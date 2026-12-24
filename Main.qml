@@ -47,6 +47,8 @@ ApplicationWindow {
             }
         }
         onBuildFinished: function(success) {
+            diagnosticsManager.invalidateCompileFlagsCache()
+            window.triggerLiveDiagnosticsForActiveTab(true)
             if (window.debugAfterBuild) {
                 window.debugAfterBuild = false
                 if (success) {
@@ -55,6 +57,21 @@ ApplicationWindow {
                     debugManager.startDebug(projectManager.rootPath, buildManager.elfRelativePath, buildManager.targetCfg)
                 }
             }
+        }
+    }
+
+    DiagnosticsManager {
+        id: diagnosticsManager
+        toolchainManager: toolchainManager
+    }
+
+    Connections {
+        target: AppSettings
+        function onSettingsChanged() {
+            if (!AppSettings.liveDiagnostics)
+                diagnosticsManager.clear()
+            else
+                window.triggerLiveDiagnosticsForActiveTab(true)
         }
     }
 
@@ -120,6 +137,8 @@ ApplicationWindow {
     // =========================================================================
     property bool sidebarVisible: true
     property bool bottomPanelVisible: true
+    readonly property bool isSidebarShown: projectManager.hasProject && sidebarVisible
+    readonly property bool isBottomShown: projectManager.hasProject && bottomPanelVisible
     property real sidebarWidth: 260
     property real savedSidebarWidth: 260
     property bool sidebarCollapsePreview: false
@@ -156,6 +175,8 @@ ApplicationWindow {
     Shortcut {
         sequences: ["Ctrl+Shift+F"]
         onActivated: {
+            if (!projectManager.hasProject)
+                return
             window.activeActivityIndex = 1
             window.setSidebarVisible(true)
             globalSearchSidebar.focusSearchInput()
@@ -443,6 +464,19 @@ ApplicationWindow {
         }
     }
 
+    function triggerLiveDiagnosticsForActiveTab(immediate) {
+        if (!AppSettings.liveDiagnostics || !hasActiveTab) {
+            diagnosticsManager.clear()
+            return
+        }
+        let tab = openTabsModel.get(activeTabIndex)
+        if (!tab || !tab.ok) {
+            diagnosticsManager.clear()
+            return
+        }
+        diagnosticsManager.scheduleCheck(tab.path, tab.content, projectManager.rootPath, Boolean(immediate))
+    }
+
     function saveCurrentTab() {
         if (!hasActiveTab)
             return
@@ -456,6 +490,7 @@ ApplicationWindow {
             if (res.sizeText)
                 openTabsModel.setProperty(activeTabIndex, "sizeText", res.sizeText)
             appendBuildLog("[File] 已保存: " + tab.relativePath)
+            triggerLiveDiagnosticsForActiveTab(true)
         } else {
             appendBuildLog("[Error] " + (res.error ? res.error : qsTr("保存文件失败")))
         }
@@ -475,8 +510,13 @@ ApplicationWindow {
             selectedTreePath = tab.path
             if (isOk) {
                 codeEditor.loadDocument(tab.path, tab.title, tab.content)
+                if (AppSettings.liveDiagnostics)
+                    diagnosticsManager.scheduleCheck(tab.path, tab.content, projectManager.rootPath, true)
+                else
+                    diagnosticsManager.clear()
             } else {
                 codeEditor.clearDocument()
+                diagnosticsManager.clear()
             }
         } else {
             activeTabOk = false
@@ -487,6 +527,7 @@ ApplicationWindow {
             activeTabEncoding = "UTF-8"
             activeTabEol = "LF"
             codeEditor.clearDocument()
+            diagnosticsManager.clear()
         }
     }
 
@@ -496,8 +537,12 @@ ApplicationWindow {
                 openTabsModel.setProperty(i, "content", newContent)
                 openTabsModel.setProperty(i, "modified", true)
                 openTabsModel.setProperty(i, "lineCount", newLineCount)
-                if (i === activeTabIndex)
+                if (i === activeTabIndex) {
                     activeTabModified = true
+                    if (AppSettings.liveDiagnostics) {
+                        diagnosticsManager.scheduleCheck(editedPath, newContent, projectManager.rootPath, false)
+                    }
+                }
                 return
             }
         }
@@ -1688,14 +1733,16 @@ ApplicationWindow {
                     ToolbarButton {
                         iconName: "sidebar"
                         tip: qsTr("切换左侧边栏")
-                        active: window.sidebarVisible
+                        disabled: !projectManager.hasProject
+                        active: window.isSidebarShown
                         onClicked: window.setSidebarVisible(!window.sidebarVisible)
                     }
 
                     ToolbarButton {
                         iconName: "panel"
                         tip: qsTr("切换底部面板")
-                        active: window.bottomPanelVisible
+                        disabled: !projectManager.hasProject
+                        active: window.isBottomShown
                         onClicked: window.setBottomPanelVisible(!window.bottomPanelVisible)
                     }
                 }
@@ -1737,10 +1784,11 @@ ApplicationWindow {
                             id: actItem
                             required property int index
                             required property string modelData
-                            readonly property bool isSelected: window.sidebarVisible && window.activeActivityIndex === index
+                            readonly property bool isSelected: window.isSidebarShown && window.activeActivityIndex === index
 
                             Layout.fillWidth: true
                             Layout.preferredHeight: 42
+                            opacity: projectManager.hasProject ? 1.0 : 0.45
 
                             Rectangle {
                                 visible: actItem.isSelected
@@ -1760,7 +1808,7 @@ ApplicationWindow {
                                 radius: 7
                                 color: actItem.isSelected
                                        ? Theme.accentSoft
-                                       : (actMouse.containsMouse ? Theme.hoverBg : "transparent")
+                                       : (projectManager.hasProject && actMouse.containsMouse ? Theme.hoverBg : "transparent")
 
                                 LineIcon {
                                     anchors.centerIn: parent
@@ -1773,14 +1821,16 @@ ApplicationWindow {
 
                             ToolTip.visible: actMouse.containsMouse
                             ToolTip.delay: 350
-                            ToolTip.text: window.activityTips[actItem.index]
+                            ToolTip.text: projectManager.hasProject ? window.activityTips[actItem.index] : qsTr("请先打开或新建项目")
 
                             MouseArea {
                                 id: actMouse
                                 anchors.fill: parent
                                 hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
+                                cursorShape: projectManager.hasProject ? Qt.PointingHandCursor : Qt.ArrowCursor
                                 onClicked: {
+                                    if (!projectManager.hasProject)
+                                        return
                                     if (window.activeActivityIndex === actItem.index && window.sidebarVisible) {
                                         window.setSidebarVisible(false)
                                     } else {
@@ -1812,12 +1862,22 @@ ApplicationWindow {
                                    ? Theme.accentSoft
                                    : (themeBtnMouse.containsMouse ? Theme.hoverBg : "transparent")
 
-                            LineIcon {
+                            Image {
                                 anchors.centerIn: parent
-                                implicitWidth: 18
-                                implicitHeight: 18
-                                name: Theme.isDark ? "sun" : "moon"
-                                iconColor: themePopupMenu.visible ? Theme.accent : Theme.textSecondary
+                                width: 19
+                                height: 19
+                                fillMode: Image.PreserveAspectFit
+                                smooth: true
+                                mipmap: true
+                                source: {
+                                    if (themePopupMenu.visible)
+                                        return Theme.isDark
+                                               ? "qrc:/qt/qml/TraceBay/assets/icon_theme_accent_dark.png"
+                                               : "qrc:/qt/qml/TraceBay/assets/icon_theme_accent_light.png"
+                                    return Theme.isDark
+                                           ? "qrc:/qt/qml/TraceBay/assets/icon_theme_dark.png"
+                                           : "qrc:/qt/qml/TraceBay/assets/icon_theme_light.png"
+                                }
                             }
                         }
 
@@ -1849,12 +1909,22 @@ ApplicationWindow {
                                    ? Theme.accentSoft
                                    : (settingsMouse.containsMouse ? Theme.hoverBg : "transparent")
 
-                            LineIcon {
+                            Image {
                                 anchors.centerIn: parent
-                                implicitWidth: 18
-                                implicitHeight: 18
-                                name: "settings"
-                                iconColor: settingsDialog.visible ? Theme.accent : Theme.textSecondary
+                                width: 19
+                                height: 19
+                                fillMode: Image.PreserveAspectFit
+                                smooth: true
+                                mipmap: true
+                                source: {
+                                    if (settingsDialog.visible)
+                                        return Theme.isDark
+                                               ? "qrc:/qt/qml/TraceBay/assets/icon_settings_accent_dark.png"
+                                               : "qrc:/qt/qml/TraceBay/assets/icon_settings_accent_light.png"
+                                    return Theme.isDark
+                                           ? "qrc:/qt/qml/TraceBay/assets/icon_settings_dark.png"
+                                           : "qrc:/qt/qml/TraceBay/assets/icon_settings_light.png"
+                                }
                             }
                         }
 
@@ -1887,7 +1957,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
 
-                readonly property real effectiveSidebarWidth: window.sidebarVisible
+                readonly property real effectiveSidebarWidth: window.isSidebarShown
                     ? Math.max(1, Math.min(window.sidebarWidth, Math.max(120, width - 260)))
                     : 0
 
@@ -1896,7 +1966,7 @@ ApplicationWindow {
                 // -------------------------------------------------------------
                 Rectangle {
                     id: sidebarPane
-                    visible: window.sidebarVisible
+                    visible: window.isSidebarShown
                     anchors.left: parent.left
                     anchors.top: parent.top
                     anchors.bottom: parent.bottom
@@ -1986,191 +2056,6 @@ ApplicationWindow {
                                 anchors.bottom: parent.bottom
                                 height: 1
                                 color: Theme.borderSubtle
-                            }
-                        }
-
-                        // 情况 A：项目视图 - 未打开目录（仿 VS Code 初始空态）
-                        Item {
-                            visible: window.activeActivityIndex === 0 && !projectManager.hasProject
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-
-                            ColumnLayout {
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.margins: 18
-                                spacing: 12
-
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: qsTr("尚未打开文件夹。")
-                                    font.pixelSize: 12
-                                    font.weight: Font.Medium
-                                    color: Theme.textPrimary
-                                    wrapMode: Text.WordWrap
-                                }
-
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: qsTr("可基于内置或自定义模板快速新建 STM32 工程，或直接打开 STM32CubeMX（CMake）工程。")
-                                    font.pixelSize: 12
-                                    color: Theme.textSecondary
-                                    wrapMode: Text.WordWrap
-                                    lineHeight: 1.4
-                                }
-
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 32
-                                    Layout.topMargin: 4
-                                    radius: 6
-                                    color: newProjBtnMouse.pressed
-                                           ? Theme.accentHover
-                                           : (newProjBtnMouse.containsMouse ? Theme.accentHover : Theme.accent)
-
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: qsTr("新建项目")
-                                        font.pixelSize: 12
-                                        font.weight: Font.Medium
-                                        color: "#FFFFFF"
-                                    }
-
-                                    MouseArea {
-                                        id: newProjBtnMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: newProjectDialog.openWizard()
-                                    }
-                                }
-
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 32
-                                    radius: 6
-                                    color: openBtnMouse.pressed
-                                           ? Theme.buttonHoverBg
-                                           : (openBtnMouse.containsMouse ? Theme.buttonHoverBg : Theme.buttonBg)
-                                    border.width: 1
-                                    border.color: Theme.borderStrong
-
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: qsTr("打开项目")
-                                        font.pixelSize: 12
-                                        font.weight: Font.Medium
-                                        color: Theme.textPrimary
-                                    }
-
-                                    MouseArea {
-                                        id: openBtnMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: folderDialog.open()
-                                    }
-                                }
-
-                                // 最近打开的 3 个项目
-                                ColumnLayout {
-                                    visible: projectManager.recentProjects.length > 0
-                                    Layout.fillWidth: true
-                                    Layout.topMargin: 8
-                                    spacing: 4
-
-                                    Rectangle {
-                                        Layout.fillWidth: true
-                                        Layout.preferredHeight: 1
-                                        Layout.bottomMargin: 6
-                                        color: Theme.borderSubtle
-                                    }
-
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        spacing: 4
-
-                                        Text {
-                                            text: qsTr("最近打开")
-                                            font.pixelSize: 11
-                                            font.weight: Font.DemiBold
-                                            color: Theme.textMuted
-                                            Layout.fillWidth: true
-                                        }
-
-                                        Text {
-                                            text: qsTr("清空")
-                                            font.pixelSize: 11
-                                            color: clearSideRecMouse.containsMouse ? Theme.accent : Theme.textMuted
-
-                                            MouseArea {
-                                                id: clearSideRecMouse
-                                                anchors.fill: parent
-                                                hoverEnabled: true
-                                                cursorShape: Qt.PointingHandCursor
-                                                onClicked: projectManager.clearRecentProjects()
-                                            }
-                                        }
-                                    }
-
-                                    Repeater {
-                                        model: projectManager.recentProjects
-
-                                        delegate: Rectangle {
-                                            id: sideRecentRow
-                                            required property var modelData
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: 36
-                                            radius: 6
-                                            color: sideRecMouse.containsMouse ? Theme.hoverBg : "transparent"
-
-                                            RowLayout {
-                                                anchors.fill: parent
-                                                anchors.leftMargin: 6
-                                                anchors.rightMargin: 6
-                                                spacing: 7
-
-                                                LineIcon {
-                                                    name: "folder"
-                                                    implicitWidth: 14
-                                                    implicitHeight: 14
-                                                    iconColor: Theme.folderColor
-                                                }
-
-                                                ColumnLayout {
-                                                    Layout.fillWidth: true
-                                                    spacing: 1
-
-                                                    Text {
-                                                        Layout.fillWidth: true
-                                                        text: sideRecentRow.modelData.name
-                                                        font.pixelSize: 12
-                                                        font.weight: Font.Medium
-                                                        color: sideRecMouse.containsMouse ? Theme.accent : Theme.textPrimary
-                                                        elide: Text.ElideRight
-                                                    }
-
-                                                    Text {
-                                                        Layout.fillWidth: true
-                                                        text: sideRecentRow.modelData.displayPath
-                                                        font.pixelSize: 10
-                                                        color: Theme.textMuted
-                                                        elide: Text.ElideMiddle
-                                                    }
-                                                }
-                                            }
-
-                                            MouseArea {
-                                                id: sideRecMouse
-                                                anchors.fill: parent
-                                                hoverEnabled: true
-                                                cursorShape: Qt.PointingHandCursor
-                                                onClicked: window.openProjectFolder(sideRecentRow.modelData.path)
-                                            }
-                                        }
-                                    }
-                                }
                             }
                         }
 
@@ -2326,12 +2211,12 @@ ApplicationWindow {
                 Item {
                     id: rightArea
                     anchors.left: parent.left
-                    anchors.leftMargin: window.sidebarVisible ? (workspaceArea.effectiveSidebarWidth + 1) : 0
+                    anchors.leftMargin: window.isSidebarShown ? (workspaceArea.effectiveSidebarWidth + 1) : 0
                     anchors.right: parent.right
                     anchors.top: parent.top
                     anchors.bottom: parent.bottom
 
-                    readonly property real effectiveBottomHeight: window.bottomPanelVisible
+                    readonly property real effectiveBottomHeight: window.isBottomShown
                         ? Math.max(1, Math.min(window.bottomPanelHeight, Math.max(90, height - 140)))
                         : 0
 
@@ -2344,7 +2229,7 @@ ApplicationWindow {
                         anchors.right: parent.right
                         anchors.top: parent.top
                         anchors.bottom: parent.bottom
-                        anchors.bottomMargin: window.bottomPanelVisible ? (rightArea.effectiveBottomHeight + 1) : 0
+                        anchors.bottomMargin: window.isBottomShown ? (rightArea.effectiveBottomHeight + 1) : 0
                         color: Theme.editorBg
 
                         ColumnLayout {
@@ -2754,6 +2639,9 @@ ApplicationWindow {
                                     debugCurrentLine: (debugManager.active && debugManager.paused && debugManager.currentFile === filePath)
                                                       ? debugManager.currentLine
                                                       : -1
+                                    diagnostics: (AppSettings.liveDiagnostics && diagnosticsManager.checkedFilePath === filePath)
+                                                 ? diagnosticsManager.diagnostics
+                                                 : []
                                     onDocumentEdited: function(path, content, lineCount) {
                                         window.applyEditorEdit(path, content, lineCount)
                                     }
@@ -2780,7 +2668,7 @@ ApplicationWindow {
                     // ---------------------------------------------------------
                     Rectangle {
                         id: bottomPanel
-                        visible: window.bottomPanelVisible
+                        visible: window.isBottomShown
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.bottom: parent.bottom
@@ -2809,7 +2697,7 @@ ApplicationWindow {
                                             qsTr("构建输出"),
                                             qsTr("OpenOCD 日志"),
                                             qsTr("调试控制台"),
-                                            qsTr("问题 (") + buildManager.problemCount + ")"
+                                            qsTr("问题 (") + (diagnosticsManager.diagnostics.length > 0 ? diagnosticsManager.diagnostics.length : buildManager.problemCount) + ")"
                                         ]
 
                                         delegate: Item {
@@ -2877,7 +2765,9 @@ ApplicationWindow {
                                 }
                             }
 
+                            // 日志文本视图（构建输出 / OpenOCD / 调试控制台）
                             ScrollView {
+                                visible: window.activeBottomTabIndex <= 2
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
                                 clip: true
@@ -2896,19 +2786,130 @@ ApplicationWindow {
                                     font.pixelSize: 12
                                     color: Theme.textSecondary
                                     text: {
-                                        if (window.activeBottomTabIndex === 0) {
+                                        if (window.activeBottomTabIndex === 0)
                                             return buildManager.buildLog
-                                        } else if (window.activeBottomTabIndex === 1) {
+                                        if (window.activeBottomTabIndex === 1)
                                             return buildManager.openocdLog
-                                        } else if (window.activeBottomTabIndex === 2) {
-                                            return debugManager.debugLog
-                                        } else {
-                                            return buildManager.problemsLog.length > 0
-                                                   ? buildManager.problemsLog
-                                                   : qsTr("当前工作区未检测到编译错误或警告。")
-                                        }
+                                        return debugManager.debugLog
                                     }
                                     onTextChanged: cursorPosition = length
+                                }
+                            }
+
+                            // 实时问题列表视图（支持点击直接跳转定位错误/警告行，同时兼容构建日志问题）
+                            Flickable {
+                                id: problemsFlick
+                                visible: window.activeBottomTabIndex === 3
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                clip: true
+                                contentWidth: width
+                                contentHeight: problemsCol.implicitHeight + 16
+                                boundsBehavior: Flickable.StopAtBounds
+
+                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                ColumnLayout {
+                                    id: problemsCol
+                                    width: problemsFlick.width
+                                    spacing: 0
+
+                                    // 无任何问题时的空态提示
+                                    Item {
+                                        visible: diagnosticsManager.diagnostics.length === 0 && buildManager.problemsLog.length === 0
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 68
+
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            anchors.left: parent.left
+                                            anchors.leftMargin: 16
+                                            text: diagnosticsManager.checking
+                                                  ? qsTr("正在使用 arm-none-eabi-gcc 实时检查当前文件...")
+                                                  : qsTr("当前文件未检测到语法或编译错误。")
+                                            font.pixelSize: 12
+                                            color: Theme.textMuted
+                                        }
+                                    }
+
+                                    // 实时编译器诊断行（点击直接跳转到代码行）
+                                    Repeater {
+                                        model: diagnosticsManager.diagnostics
+
+                                        delegate: Rectangle {
+                                            id: probRow
+                                            required property var modelData
+                                            readonly property bool isWarn: modelData.severity === "warning"
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 28
+                                            color: probRowMouse.containsMouse ? Theme.hoverBg : "transparent"
+
+                                            RowLayout {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 14
+                                                anchors.rightMargin: 14
+                                                spacing: 8
+
+                                                Rectangle {
+                                                    Layout.preferredWidth: probBadgeTxt.implicitWidth + 10
+                                                    Layout.preferredHeight: 16
+                                                    radius: 3
+                                                    color: probRow.isWarn ? Theme.warningSoft : Theme.dangerSoft
+
+                                                    Text {
+                                                        id: probBadgeTxt
+                                                        anchors.centerIn: parent
+                                                        text: probRow.isWarn ? qsTr("警告") : qsTr("错误")
+                                                        font.pixelSize: 10
+                                                        font.weight: Font.DemiBold
+                                                        color: probRow.isWarn ? Theme.warning : Theme.danger
+                                                    }
+                                                }
+
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: probRow.modelData.message
+                                                    font.family: Theme.monoFont
+                                                    font.pixelSize: 11
+                                                    color: Theme.textPrimary
+                                                    elide: Text.ElideRight
+                                                }
+
+                                                Text {
+                                                    text: probRow.modelData.fileName + ":" + probRow.modelData.line + ":" + probRow.modelData.column
+                                                    font.family: Theme.monoFont
+                                                    font.pixelSize: 11
+                                                    color: Theme.textMuted
+                                                }
+                                            }
+
+                                            MouseArea {
+                                                id: probRowMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: window.navigateToFileLine(probRow.modelData.filePath, probRow.modelData.line)
+                                            }
+                                        }
+                                    }
+
+                                    // 最近一次完整构建的错误/警告输出（当存在构建诊断时附在下方）
+                                    TextArea {
+                                        visible: buildManager.problemsLog.length > 0
+                                        Layout.fillWidth: true
+                                        readOnly: true
+                                        selectByMouse: true
+                                        wrapMode: TextEdit.Wrap
+                                        background: null
+                                        leftPadding: 14
+                                        rightPadding: 14
+                                        topPadding: 8
+                                        bottomPadding: 8
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: 11
+                                        color: Theme.textSecondary
+                                        text: (diagnosticsManager.diagnostics.length > 0 ? qsTr("── 最近构建诊断 ──\n") : "") + buildManager.problemsLog
+                                    }
                                 }
                             }
 
@@ -2967,7 +2968,7 @@ ApplicationWindow {
                     // 上下拖拽分割线（编辑区 ↔ 底部日志区，9px 命中热区，双击重置）
                     Item {
                         id: bottomSash
-                        visible: window.bottomPanelVisible
+                        visible: window.isBottomShown
                         z: 50
                         anchors.left: parent.left
                         anchors.right: parent.right
@@ -3046,7 +3047,7 @@ ApplicationWindow {
                 // 左右拖拽分割线（左侧项目栏 ↔ 右侧编辑区，9px 命中热区，双击重置）
                 Item {
                     id: sidebarSash
-                    visible: window.sidebarVisible
+                    visible: window.isSidebarShown
                     z: 50
                     anchors.top: parent.top
                     anchors.bottom: parent.bottom
@@ -3262,6 +3263,55 @@ ApplicationWindow {
                     Layout.preferredWidth: 1
                     Layout.preferredHeight: 12
                     color: Theme.border
+                }
+
+                // 实时编译检查错误/警告状态徽章（点击直接打开“问题”面板）
+                Rectangle {
+                    visible: AppSettings.liveDiagnostics && window.hasActiveTab && window.activeTabOk && codeEditor.languageLabel === "C / C++"
+                    Layout.preferredHeight: 18
+                    Layout.preferredWidth: liveDiagRow.implicitWidth + 10
+                    radius: 4
+                    color: liveDiagMouse.containsMouse ? Theme.hoverBg : "transparent"
+
+                    RowLayout {
+                        id: liveDiagRow
+                        anchors.centerIn: parent
+                        spacing: 6
+
+                        Text {
+                            visible: diagnosticsManager.checking
+                            text: qsTr("检查中...")
+                            font.pixelSize: 11
+                            color: Theme.textMuted
+                        }
+
+                        Text {
+                            visible: !diagnosticsManager.checking
+                            text: "⊗ " + diagnosticsManager.errorCount
+                            font.pixelSize: 11
+                            font.weight: diagnosticsManager.errorCount > 0 ? Font.DemiBold : Font.Normal
+                            color: diagnosticsManager.errorCount > 0 ? Theme.danger : Theme.textMuted
+                        }
+
+                        Text {
+                            visible: !diagnosticsManager.checking
+                            text: "⚠ " + diagnosticsManager.warningCount
+                            font.pixelSize: 11
+                            font.weight: diagnosticsManager.warningCount > 0 ? Font.DemiBold : Font.Normal
+                            color: diagnosticsManager.warningCount > 0 ? Theme.warning : Theme.textMuted
+                        }
+                    }
+
+                    MouseArea {
+                        id: liveDiagMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            window.setBottomPanelVisible(true)
+                            window.activeBottomTabIndex = 3
+                        }
+                    }
                 }
 
                 Text {

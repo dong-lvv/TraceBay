@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(TraceBay VERSION 1.0 LANGUAGES CXX OBJCXX)
+project(TraceBay VERSION 1.1 LANGUAGES CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(QT_QML_GENERATE_QMLLS_INI ON)
@@ -48,6 +48,8 @@ qt_add_qml_module(appTraceBay
         CodeEditorEngine.cpp
         DebugManager.h
         DebugManager.cpp
+        DiagnosticsManager.h
+        DiagnosticsManager.cpp
         DisassemblyManager.h
         DisassemblyManager.cpp
         SerialManager.h
@@ -66,6 +68,14 @@ qt_add_qml_module(appTraceBay
     RESOURCES
         assets/AppIcon.png
         assets/AppIconTight.png
+        assets/icon_settings_light.png
+        assets/icon_settings_dark.png
+        assets/icon_settings_accent_light.png
+        assets/icon_settings_accent_dark.png
+        assets/icon_theme_light.png
+        assets/icon_theme_dark.png
+        assets/icon_theme_accent_light.png
+        assets/icon_theme_accent_dark.png
 )
 
 # Qt for iOS sets MACOSX_BUNDLE_GUI_IDENTIFIER automatically since Qt 6.1.

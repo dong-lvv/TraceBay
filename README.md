@@ -20,6 +20,7 @@
 
 - **现代化代码编辑器（VS Code 浅色 / 深色双主题）**
   - 完整适配 **VS Code Light Modern** 与 **Dark Modern** 双配色及 macOS 原生深浅色窗口标题栏。
+  - 支持 **实时编译器错误检查**：编辑 C/C++ 代码时自动调用 `arm-none-eabi-gcc` 检查语法与类型错误，用红/黄波浪线标注并支持悬停诊断气泡与问题面板一键跳转。
   - 支持 C / C++ / CMake / ARM 汇编 / 链接脚本语法高亮、智能缩进、括号自动闭合与匹配高亮、上下文代码补全（`⌃Space`）。
   - 支持 **`⌘/Ctrl + 点击` 或 `F12` 转到定义 / 打开头文件**、右键编辑菜单、以及主界面左右/上下分栏自由拉伸与过窄自动折叠。
   - 支持 **全局搜索（`⇧⌘F`）**，按文件名或文件内容快速检索（支持区分大小写、全词匹配、正则表达式）。
@@ -37,7 +38,7 @@
 
 ## 快速安装（macOS Apple Silicon）
 
-1. 前往本仓库 [Releases v1.0](https://github.com/dong-lvv/TraceBay/releases/tag/v1.0) 下载 **`TraceBay-1.0-macOS-arm64.dmg`**。
+1. 前往本仓库 [Releases v1.1](https://github.com/dong-lvv/TraceBay/releases/tag/v1.1) 下载 **`TraceBay-1.1-macOS-arm64.dmg`**。
 2. 双击打开 `.dmg`，将 **`TraceBay.app`** 拖入 **`Applications`** 文件夹即可。
 3. 首次打开若 macOS 提示“无法验证开发者”，请在访达中右键点击 `TraceBay.app` → **打开**，或在终端执行：
    ```bash
@@ -52,26 +53,3 @@ TraceBay 内置工具链检测与一键安装窗口（点击底部状态栏对�
 brew install cmake ninja open-ocd stlink
 brew install --cask gcc-arm-embedded
 ```
-
----
-
-## 从源码构建与打包 DMG
-
-**环境要求**：macOS 14+（Apple Silicon）、Xcode Command Line Tools、Qt 6.8+（含 `QtQuick`、`QtQuick.Controls`、`QtQuick.Dialogs`）。
-
-```bash
-# 1. 配置与编译 Release 版本
-cmake -S . -B build/Qt_Macos_Release \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH=/Users/<your-name>/Qt/6.8.3/macos
-cmake --build build/Qt_Macos_Release --target appTraceBay --parallel 8
-
-# 2. 一键打包 macOS 直装 DMG（输出到 dist/）
-QT_PREFIX=/Users/<your-name>/Qt/6.8.3/macos ./scripts/package_macos_dmg.sh
-```
-
----
-
-## License
-
-本项目基于 [MIT License](LICENSE) 开源。

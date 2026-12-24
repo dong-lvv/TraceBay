@@ -654,6 +654,13 @@ Popup {
                             checked: AppSettings.highlightCurrentLine
                             onToggled: AppSettings.highlightCurrentLine = !AppSettings.highlightCurrentLine
                         }
+
+                        SettingToggleRow {
+                            title: qsTr("实时代码错误检查（红色波浪线）")
+                            desc: qsTr("编辑 C/C++ 代码时自动调用 arm-none-eabi-gcc 实时检查语法与类型错误，并用红/黄波浪线标注")
+                            checked: AppSettings.liveDiagnostics
+                            onToggled: AppSettings.liveDiagnostics = !AppSettings.liveDiagnostics
+                        }
                     }
 
                     // =========================================================

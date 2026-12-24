@@ -14,6 +14,7 @@ AppSettings::AppSettings(QObject *parent)
     m_autoComplete         = s.value(QStringLiteral("editor/autoComplete"), true).toBool();
     m_showLineNumbers      = s.value(QStringLiteral("editor/showLineNumbers"), true).toBool();
     m_highlightCurrentLine = s.value(QStringLiteral("editor/highlightCurrentLine"), true).toBool();
+    m_liveDiagnostics      = s.value(QStringLiteral("editor/liveDiagnostics"), true).toBool();
 
     m_autoSaveBeforeBuild  = s.value(QStringLiteral("build/autoSaveBeforeBuild"), true).toBool();
     m_buildJobs            = qBound(0, s.value(QStringLiteral("build/jobs"), 0).toInt(), 32);
@@ -35,6 +36,7 @@ void AppSettings::save()
     s.setValue(QStringLiteral("editor/autoComplete"), m_autoComplete);
     s.setValue(QStringLiteral("editor/showLineNumbers"), m_showLineNumbers);
     s.setValue(QStringLiteral("editor/highlightCurrentLine"), m_highlightCurrentLine);
+    s.setValue(QStringLiteral("editor/liveDiagnostics"), m_liveDiagnostics);
 
     s.setValue(QStringLiteral("build/autoSaveBeforeBuild"), m_autoSaveBeforeBuild);
     s.setValue(QStringLiteral("build/jobs"), m_buildJobs);
@@ -179,6 +181,16 @@ void AppSettings::setStopAtMain(bool stop)
     emit settingsChanged();
 }
 
+bool AppSettings::liveDiagnostics() const { return m_liveDiagnostics; }
+void AppSettings::setLiveDiagnostics(bool enabled)
+{
+    if (m_liveDiagnostics == enabled)
+        return;
+    m_liveDiagnostics = enabled;
+    save();
+    emit settingsChanged();
+}
+
 void AppSettings::resetToDefaults()
 {
     m_editorFontSize = 13;
@@ -189,6 +201,7 @@ void AppSettings::resetToDefaults()
     m_autoComplete = true;
     m_showLineNumbers = true;
     m_highlightCurrentLine = true;
+    m_liveDiagnostics = true;
 
     m_autoSaveBeforeBuild = true;
     m_buildJobs = 0;

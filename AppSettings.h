@@ -19,6 +19,7 @@ class AppSettings : public QObject
     Q_PROPERTY(bool autoComplete READ autoComplete WRITE setAutoComplete NOTIFY settingsChanged)
     Q_PROPERTY(bool showLineNumbers READ showLineNumbers WRITE setShowLineNumbers NOTIFY settingsChanged)
     Q_PROPERTY(bool highlightCurrentLine READ highlightCurrentLine WRITE setHighlightCurrentLine NOTIFY settingsChanged)
+    Q_PROPERTY(bool liveDiagnostics READ liveDiagnostics WRITE setLiveDiagnostics NOTIFY settingsChanged)
 
     // Build & Debug settings
     Q_PROPERTY(bool autoSaveBeforeBuild READ autoSaveBeforeBuild WRITE setAutoSaveBeforeBuild NOTIFY settingsChanged)
@@ -54,6 +55,9 @@ public:
     bool highlightCurrentLine() const;
     void setHighlightCurrentLine(bool enabled);
 
+    bool liveDiagnostics() const;
+    void setLiveDiagnostics(bool enabled);
+
     bool autoSaveBeforeBuild() const;
     void setAutoSaveBeforeBuild(bool enabled);
 
@@ -85,6 +89,7 @@ private:
     bool m_autoComplete = true;
     bool m_showLineNumbers = true;
     bool m_highlightCurrentLine = true;
+    bool m_liveDiagnostics = true;
 
     bool m_autoSaveBeforeBuild = true;
     int m_buildJobs = 0;

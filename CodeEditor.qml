@@ -19,6 +19,7 @@ Item {
     property bool highlightCurrentLine: AppSettings.highlightCurrentLine
     property var breakpointLines: []
     property int debugCurrentLine: -1
+    property var diagnostics: []
 
     readonly property string languageLabel: engine.languageLabel
     readonly property int cursorLine: cursorMeta.line
@@ -46,6 +47,59 @@ Item {
     property var completionItems: []
     property int completionIndex: 0
     property bool completionOpen: false
+    property var hoveredDiagnostics: []
+    property rect hoverDiagRect: Qt.rect(0, 0, 0, 0)
+
+    onDiagnosticsChanged: {
+        hoveredDiagnostics = []
+    }
+
+    function updateHoveredDiagnostics(mouseX, mouseY) {
+        if (!diagnostics || diagnostics.length === 0 || filePath.length === 0 || completionOpen) {
+            if (hoveredDiagnostics.length > 0)
+                hoveredDiagnostics = []
+            return
+        }
+        let pos = codeArea.positionAt(mouseX, mouseY)
+        let lineInfo = engine.lineColumnAt(codeArea.text, pos)
+        let lineNum = lineInfo.line
+        let hits = []
+        let firstRect = Qt.rect(0, 0, 0, 0)
+
+        for (let i = 0; i < diagnostics.length; ++i) {
+            let d = diagnostics[i]
+            if (d.line !== lineNum)
+                continue
+            let s = d.startOffset
+            let e = Math.max(d.endOffset, s + 1)
+            if (pos >= Math.max(0, s - 1) && pos <= e + 2) {
+                if (hits.length === 0)
+                    firstRect = codeArea.positionToRectangle(s)
+                hits.push(d)
+            }
+        }
+        // Fallback: if cursor is on the same line right over an EOL squiggle
+        if (hits.length === 0) {
+            for (let j = 0; j < diagnostics.length; ++j) {
+                let d2 = diagnostics[j]
+                if (d2.line === lineNum && d2.endOffset <= d2.startOffset) {
+                    let rEnd = codeArea.positionToRectangle(d2.startOffset)
+                    if (mouseX >= rEnd.x - 6 && mouseX <= rEnd.x + 22 && mouseY >= rEnd.y && mouseY <= rEnd.y + Math.max(18, rEnd.height)) {
+                        if (hits.length === 0)
+                            firstRect = rEnd
+                        hits.push(d2)
+                    }
+                }
+            }
+        }
+
+        if (hits.length > 0) {
+            hoverDiagRect = firstRect
+            hoveredDiagnostics = hits
+        } else if (hoveredDiagnostics.length > 0) {
+            hoveredDiagnostics = []
+        }
+    }
 
     onFileNameChanged: {
         if (!_loading && engine.fileName !== fileName) {
@@ -753,6 +807,26 @@ Item {
                 }
             }
 
+            // 行号栏右侧边缘的错误/警告指示条
+            Repeater {
+                model: root.diagnostics
+
+                delegate: Rectangle {
+                    id: gutterDiagMark
+                    required property var modelData
+                    property rect r: modelData.line > 0 ? root.lineRect(modelData.line) : Qt.rect(0, -100, 0, 0)
+                    visible: modelData.line > 0 && modelData.line <= codeArea.lineCount
+                    x: parent.width - 4
+                    y: r.y + 2
+                    width: 3
+                    height: Math.max(12, r.height - 4)
+                    radius: 1.5
+                    color: modelData.severity === "warning"
+                           ? (Theme.isDark ? "#CCA700" : "#BF8803")
+                           : (Theme.isDark ? "#F14C4C" : "#E51400")
+                }
+            }
+
             Rectangle {
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
@@ -911,11 +985,16 @@ Item {
                                   || ((mouse.modifiers & Qt.MetaModifier) !== 0)
                     if (root.linkModifierDown !== modDown)
                         root.linkModifierDown = modDown
+                    root.updateHoveredDiagnostics(mouse.x, mouse.y)
                 }
 
-                onExited: root.linkModifierDown = false
+                onExited: {
+                    root.linkModifierDown = false
+                    root.hoveredDiagnostics = []
+                }
 
                 onPressed: function(mouse) {
+                    root.hoveredDiagnostics = []
                     if (mouse.button === Qt.RightButton) {
                         mouse.accepted = true
                         codeArea.forceActiveFocus()
@@ -1032,6 +1111,7 @@ Item {
 
                 // 自动补全成对括号与引号
                 if (event.text.length === 1 && !(event.modifiers & Qt.ControlModifier) && !(event.modifiers & Qt.MetaModifier)) {
+                    root.hoveredDiagnostics = []
                     if (root.handleAutoPair(event.text)) {
                         event.accepted = true
                         return
@@ -1156,6 +1236,172 @@ Item {
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: root.acceptCompletion(compRow.index)
+                }
+            }
+        }
+    }
+
+    // 实时编译诊断红色/黄色波浪线层（置于文本上方，裁剪在代码区视口内，不拦截鼠标）
+    Item {
+        id: squiggleViewportClip
+        anchors.left: parent.left
+        anchors.leftMargin: lineGutter.width
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        clip: true
+        z: 10
+        visible: root.filePath.length > 0 && root.diagnostics.length > 0
+
+        Item {
+            x: -flick.contentX
+            y: -flick.contentY
+            width: codeArea.width
+            height: codeArea.height
+
+            Repeater {
+                model: root.diagnostics
+
+                delegate: Canvas {
+                    id: squiggleCanvas
+                    required property var modelData
+                    readonly property rect r1: codeArea.positionToRectangle(modelData.startOffset)
+                    readonly property rect r2: (modelData.endOffset > modelData.startOffset)
+                                               ? codeArea.positionToRectangle(modelData.endOffset)
+                                               : r1
+                    readonly property bool sameLine: Math.abs(r2.y - r1.y) < 4
+                    readonly property real spanW: sameLine && (r2.x - r1.x) > 4
+                                                  ? (r2.x - r1.x)
+                                                  : Math.max(12, Math.ceil(root.fontSize * 0.95))
+                    readonly property color waveColor: modelData.severity === "warning"
+                                                       ? (Theme.isDark ? "#CCA700" : "#BF8803")
+                                                       : (Theme.isDark ? "#F14C4C" : "#E51400")
+
+                    x: r1.x
+                    y: r1.y + Math.max(12, r1.height) - 2
+                    width: Math.max(10, spanW)
+                    height: 5
+
+                    onWidthChanged: requestPaint()
+                    onWaveColorChanged: requestPaint()
+                    Component.onCompleted: requestPaint()
+
+                    onPaint: {
+                        let ctx = getContext("2d")
+                        ctx.clearRect(0, 0, width, height)
+                        ctx.strokeStyle = waveColor
+                        ctx.lineWidth = 1.25
+                        ctx.beginPath()
+                        let step = 3.2
+                        let midY = 2.5
+                        let amp = 1.4
+                        let xPos = 0
+                        let up = true
+                        ctx.moveTo(0, midY)
+                        while (xPos < width) {
+                            let nextX = Math.min(width, xPos + step)
+                            let peakY = up ? (midY - amp) : (midY + amp)
+                            ctx.lineTo((xPos + nextX) / 2, peakY)
+                            ctx.lineTo(nextX, midY)
+                            xPos = nextX
+                            up = !up
+                        }
+                        ctx.stroke()
+                    }
+                }
+            }
+        }
+    }
+
+    // 悬停错误/警告诊断详情气泡（VS Code 风格）
+    Rectangle {
+        id: diagHoverPopup
+        visible: root.hoveredDiagnostics.length > 0 && !root.completionOpen
+        z: 25
+        width: Math.min(460, Math.max(240, diagHoverCol.implicitWidth + 24))
+        height: diagHoverCol.implicitHeight + 18
+        radius: 8
+        color: Theme.popupBg
+        border.width: 1
+        border.color: Theme.borderStrong
+
+        property real desiredX: lineGutter.width + root.hoverDiagRect.x - flick.contentX
+        property real aboveY: root.hoverDiagRect.y - flick.contentY - height - 6
+        property real belowY: root.hoverDiagRect.y + Math.max(18, root.hoverDiagRect.height) - flick.contentY + 6
+
+        x: Math.max(lineGutter.width + 6, Math.min(root.width - width - 12, desiredX))
+        y: (aboveY >= 8) ? aboveY : Math.min(root.height - height - 8, Math.max(8, belowY))
+
+        ColumnLayout {
+            id: diagHoverCol
+            anchors.fill: parent
+            anchors.margins: 10
+            spacing: 8
+
+            Repeater {
+                model: root.hoveredDiagnostics
+
+                delegate: RowLayout {
+                    id: diagRow
+                    required property var modelData
+                    readonly property bool isWarn: modelData.severity === "warning"
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Rectangle {
+                        Layout.preferredWidth: 3
+                        Layout.fillHeight: true
+                        Layout.minimumHeight: 20
+                        radius: 1.5
+                        color: diagRow.isWarn
+                               ? (Theme.isDark ? "#CCA700" : "#BF8803")
+                               : (Theme.isDark ? "#F14C4C" : "#E51400")
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Rectangle {
+                                Layout.preferredWidth: sevTxt.implicitWidth + 10
+                                Layout.preferredHeight: 16
+                                radius: 3
+                                color: diagRow.isWarn ? Theme.warningSoft : Theme.dangerSoft
+
+                                Text {
+                                    id: sevTxt
+                                    anchors.centerIn: parent
+                                    text: diagRow.isWarn ? qsTr("警告") : qsTr("错误")
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                    color: diagRow.isWarn ? Theme.warning : Theme.danger
+                                }
+                            }
+
+                            Text {
+                                text: qsTr("第 ") + diagRow.modelData.line + qsTr(" 行，第 ") + diagRow.modelData.column + qsTr(" 列")
+                                font.pixelSize: 10
+                                color: Theme.textMuted
+                            }
+
+                            Item { Layout.fillWidth: true }
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            Layout.maximumWidth: 416
+                            text: diagRow.modelData.message
+                            font.family: root.monoFont
+                            font.pixelSize: 11
+                            color: Theme.textPrimary
+                            wrapMode: Text.WordWrap
+                            lineHeight: 1.35
+                        }
+                    }
                 }
             }
         }

@@ -9,7 +9,7 @@ DMG_ROOT="${DIST_DIR}/dmg_root"
 APP_NAME="TraceBay.app"
 APP_BUNDLE="${DMG_ROOT}/${APP_NAME}"
 ARCH="$(uname -m)"
-VERSION="1.0"
+VERSION="1.1"
 DMG_OUT="${DIST_DIR}/TraceBay-${VERSION}-macOS-${ARCH}.dmg"
 
 echo "==> [1/5] Configuring & building Release (${ARCH})..."
@@ -64,5 +64,6 @@ hdiutil create \
     "${DMG_OUT}"
 
 hdiutil verify "${DMG_OUT}"
+rm -rf "${DMG_ROOT}"
 echo "==> Done! DMG created at: ${DMG_OUT}"
 ls -lh "${DMG_OUT}"
