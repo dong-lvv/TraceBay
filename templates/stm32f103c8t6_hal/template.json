@@ -1,0 +1,10 @@
+{
+    "id": "stm32f103c8t6-hal-minimal",
+    "name": "STM32F103C8T6 最小工程",
+    "family": "STM32F1",
+    "mcu": "STM32F103C8T6",
+    "framework": "HAL + CMSIS",
+    "description": "开箱即用的 STM32F103C8T6（Cortex-M3，64KB Flash / 20KB RAM）CMake 工程模板，内置 HAL 驱动库、CMSIS、LED 示例与 ARM GCC 工具链，无需 CubeMX 即可直接编译、烧录与断点调试。",
+    "entryFile": "User/Src/main.c",
+    "tags": ["HAL", "CMake", "LED", "内置模板"]
+}

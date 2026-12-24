@@ -1,0 +1,27 @@
+# Build & packaging outputs
+build/
+dist/
+*.dmg
+*.app/
+
+# Qt Creator / IDE metadata
+.qtcreator/
+.qmlls.ini
+CMakeLists.txt.user*
+.vscode/
+.idea/
+
+# macOS system files
+.DS_Store
+._*
+
+# Compiled binaries & temporary files
+*.o
+*.obj
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+*.log
