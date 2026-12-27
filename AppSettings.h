@@ -22,6 +22,8 @@ class AppSettings : public QObject
     Q_PROPERTY(bool liveDiagnostics READ liveDiagnostics WRITE setLiveDiagnostics NOTIFY settingsChanged)
 
     // Build & Debug settings
+    Q_PROPERTY(QString templatesDir READ templatesDir WRITE setTemplatesDir NOTIFY settingsChanged)
+    Q_PROPERTY(QString defaultTemplatesDir READ defaultTemplatesDir CONSTANT)
     Q_PROPERTY(bool autoSaveBeforeBuild READ autoSaveBeforeBuild WRITE setAutoSaveBeforeBuild NOTIFY settingsChanged)
     Q_PROPERTY(int buildJobs READ buildJobs WRITE setBuildJobs NOTIFY settingsChanged) // 0 = auto
     Q_PROPERTY(QString openocdInterface READ openocdInterface WRITE setOpenocdInterface NOTIFY settingsChanged)
@@ -58,6 +60,11 @@ public:
     bool liveDiagnostics() const;
     void setLiveDiagnostics(bool enabled);
 
+    QString templatesDir() const;
+    void setTemplatesDir(const QString &dirOrUrl);
+    QString defaultTemplatesDir() const;
+    Q_INVOKABLE void openTemplatesDirectory() const;
+
     bool autoSaveBeforeBuild() const;
     void setAutoSaveBeforeBuild(bool enabled);
 
@@ -91,6 +98,7 @@ private:
     bool m_highlightCurrentLine = true;
     bool m_liveDiagnostics = true;
 
+    QString m_templatesDir;
     bool m_autoSaveBeforeBuild = true;
     int m_buildJobs = 0;
     QString m_openocdInterface = QStringLiteral("interface/stlink.cfg");

@@ -1,6 +1,7 @@
 #include "ProjectManager.h"
 
 #include <QClipboard>
+#include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -29,6 +30,37 @@ ProjectManager::ProjectManager(QObject *parent)
     : QAbstractListModel(parent)
 {
     loadRecentProjects();
+
+    m_treeDebounceTimer.setSingleShot(true);
+    m_treeDebounceTimer.setInterval(260);
+    connect(&m_treeDebounceTimer, &QTimer::timeout, this, [this]() {
+        if (m_rootPath.isEmpty())
+            return;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (now - m_lastInternalTreeOpMs < 450) {
+            syncWatchedDirectories();
+            return;
+        }
+        // Prune expanded folders that no longer exist
+        for (auto it = m_expandedDirs.begin(); it != m_expandedDirs.end();) {
+            if (!QDir(*it).exists())
+                it = m_expandedDirs.erase(it);
+            else
+                ++it;
+        }
+        syncWatchedDirectories();
+        rebuildTree();
+        emit externalTreeChanged();
+    });
+
+    m_fileDebounceTimer.setSingleShot(true);
+    m_fileDebounceTimer.setInterval(180);
+    connect(&m_fileDebounceTimer, &QTimer::timeout, this, [this]() {
+        checkOpenFilesForExternalChanges();
+    });
+
+    connect(&m_fsWatcher, &QFileSystemWatcher::directoryChanged, this, &ProjectManager::handleDirectoryChanged);
+    connect(&m_fsWatcher, &QFileSystemWatcher::fileChanged, this, &ProjectManager::handleFileChanged);
 }
 
 int ProjectManager::rowCount(const QModelIndex &parent) const
@@ -195,7 +227,12 @@ void ProjectManager::openProject(const QUrl &folderUrl)
 
     m_rootPath = targetPath;
     m_expandedDirs.clear();
+    m_openFilePaths.clear();
+    m_openFileStamps.clear();
+    m_internalWriteMs.clear();
+    m_watchedDirMtimes.clear();
     rebuildTree();
+    syncWatchedDirectories();
     recordRecentProject(targetPath);
     emit rootPathChanged();
 }
@@ -205,10 +242,21 @@ void ProjectManager::closeProject()
     if (m_rootPath.isEmpty())
         return;
 
+    m_treeDebounceTimer.stop();
+    m_fileDebounceTimer.stop();
+    if (!m_fsWatcher.directories().isEmpty())
+        m_fsWatcher.removePaths(m_fsWatcher.directories());
+    if (!m_fsWatcher.files().isEmpty())
+        m_fsWatcher.removePaths(m_fsWatcher.files());
+
     beginResetModel();
     m_rootPath.clear();
     m_nodes.clear();
     m_expandedDirs.clear();
+    m_openFilePaths.clear();
+    m_openFileStamps.clear();
+    m_internalWriteMs.clear();
+    m_watchedDirMtimes.clear();
     endResetModel();
 
     emit rootPathChanged();
@@ -218,7 +266,9 @@ void ProjectManager::refresh()
 {
     if (m_rootPath.isEmpty())
         return;
+    syncWatchedDirectories();
     rebuildTree();
+    checkOpenFilesForExternalChanges();
 }
 
 void ProjectManager::collapseAll()
@@ -428,6 +478,15 @@ QVariantMap ProjectManager::saveFile(const QString &filePath, const QString &con
         return res;
     }
 
+    const QFileInfo savedInfo(filePath);
+    const QString absPath = savedInfo.absoluteFilePath();
+    m_internalWriteMs.insert(absPath, QDateTime::currentMSecsSinceEpoch());
+    FileStamp st;
+    st.exists = savedInfo.exists() && savedInfo.isFile();
+    st.mtimeMs = st.exists ? savedInfo.lastModified().toMSecsSinceEpoch() : -1;
+    st.size = st.exists ? savedInfo.size() : -1;
+    m_openFileStamps.insert(absPath, st);
+
     res[QStringLiteral("ok")] = true;
     res[QStringLiteral("sizeText")] = formatFileSize(data.size());
     return res;
@@ -468,7 +527,9 @@ QVariantMap ProjectManager::createFile(const QString &parentDir, const QString &
 
     if (targetDir != m_rootPath)
         m_expandedDirs.insert(QFileInfo(targetDir).absoluteFilePath());
+    markInternalTreeMutation();
     rebuildTree();
+    syncWatchedDirectories();
 
     QDir rootDir(m_rootPath);
     res[QStringLiteral("ok")] = true;
@@ -511,7 +572,9 @@ QVariantMap ProjectManager::createFolder(const QString &parentDir, const QString
 
     if (targetDir != m_rootPath)
         m_expandedDirs.insert(QFileInfo(targetDir).absoluteFilePath());
+    markInternalTreeMutation();
     rebuildTree();
+    syncWatchedDirectories();
 
     res[QStringLiteral("ok")] = true;
     res[QStringLiteral("path")] = QFileInfo(fullPath).absoluteFilePath();
@@ -581,7 +644,9 @@ QVariantMap ProjectManager::renameEntry(const QString &oldPath, const QString &n
         m_expandedDirs = updated;
     }
 
+    markInternalTreeMutation();
     rebuildTree();
+    syncWatchedDirectories();
 
     res[QStringLiteral("ok")] = true;
     res[QStringLiteral("isDir")] = oldInfo.isDir();
@@ -632,7 +697,9 @@ QVariantMap ProjectManager::deleteEntry(const QString &targetPath)
         }
     }
 
+    markInternalTreeMutation();
     rebuildTree();
+    syncWatchedDirectories();
 
     res[QStringLiteral("ok")] = true;
     res[QStringLiteral("isDir")] = info.isDir();
@@ -905,4 +972,864 @@ QVariantMap ProjectManager::searchProject(const QString &query,
     res[QStringLiteral("matchedFileCount")] = matchedFileCount;
     res[QStringLiteral("truncated")] = truncated;
     return res;
+}
+
+namespace {
+
+bool isOfficialStDriverFolder(const QString &name)
+{
+    if (name.compare(QStringLiteral("CMSIS"), Qt::CaseInsensitive) == 0)
+        return true;
+    static const QRegularExpression halRe(QStringLiteral("^STM32[A-Za-z0-9]+_HAL_Driver$"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    return halRe.match(name).hasMatch();
+}
+
+QString sanitizeRelativeSubPath(const QString &raw)
+{
+    QString s = raw.trimmed();
+    s.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    while (s.startsWith(QLatin1Char('/')))
+        s.remove(0, 1);
+    while (s.endsWith(QLatin1Char('/')))
+        s.chop(1);
+    const QStringList parts = s.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    QStringList clean;
+    for (const QString &part : parts) {
+        if (part == QStringLiteral(".") || part == QStringLiteral(".."))
+            return {};
+        clean.append(part);
+    }
+    return clean.join(QLatin1Char('/'));
+}
+
+QString toHeaderGuard(const QString &baseName)
+{
+    QString guard;
+    for (const QChar ch : baseName) {
+        if (ch.isLetterOrNumber())
+            guard.append(ch.toUpper());
+        else
+            guard.append(QLatin1Char('_'));
+    }
+    if (guard.isEmpty())
+        guard = QStringLiteral("DRIVER");
+    return QStringLiteral("__") + guard + QStringLiteral("_H");
+}
+
+QString toFunctionPrefix(const QString &baseName)
+{
+    QString prefix;
+    for (const QChar ch : baseName) {
+        if (ch.isLetterOrNumber() || ch == QLatin1Char('_'))
+            prefix.append(ch.toUpper());
+        else
+            prefix.append(QLatin1Char('_'));
+    }
+    if (prefix.isEmpty() || prefix.at(0).isDigit())
+        prefix.prepend(QStringLiteral("DRV_"));
+    return prefix;
+}
+
+struct CMakeBlockSpan {
+    bool found = false;
+    int openParen = -1;
+    int closeParen = -1;
+};
+
+int findMatchingCloseParen(const QString &text, int openParen)
+{
+    int depth = 1;
+    bool inQuotes = false;
+    bool inComment = false;
+    for (int i = openParen + 1; i < text.size(); ++i) {
+        const QChar c = text.at(i);
+        if (inComment) {
+            if (c == QLatin1Char('\n'))
+                inComment = false;
+            continue;
+        }
+        if (inQuotes) {
+            if (c == QLatin1Char('\\') && i + 1 < text.size()) {
+                ++i;
+                continue;
+            }
+            if (c == QLatin1Char('"'))
+                inQuotes = false;
+            continue;
+        }
+        if (c == QLatin1Char('#')) {
+            inComment = true;
+            continue;
+        }
+        if (c == QLatin1Char('"')) {
+            inQuotes = true;
+            continue;
+        }
+        if (c == QLatin1Char('(')) {
+            ++depth;
+        } else if (c == QLatin1Char(')')) {
+            --depth;
+            if (depth == 0)
+                return i;
+        }
+    }
+    return -1;
+}
+
+CMakeBlockSpan findCMakeCommandBlock(const QString &text, const QRegularExpression &headerRe)
+{
+    CMakeBlockSpan span;
+    QRegularExpressionMatchIterator it = headerRe.globalMatch(text);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        const int matchStart = m.capturedStart();
+        // Verify this match is not inside a comment on its line
+        const int lineStart = text.lastIndexOf(QLatin1Char('\n'), matchStart) + 1;
+        const QString prefix = text.mid(lineStart, matchStart - lineStart);
+        if (prefix.contains(QLatin1Char('#')))
+            continue;
+        const int openParen = text.indexOf(QLatin1Char('('), matchStart);
+        if (openParen < 0)
+            continue;
+        const int closeParen = findMatchingCloseParen(text, openParen);
+        if (closeParen < 0)
+            continue;
+        span.found = true;
+        span.openParen = openParen;
+        span.closeParen = closeParen;
+        return span;
+    }
+    return span;
+}
+
+bool cmakeBlockContainsEntry(const QString &text, const CMakeBlockSpan &span, const QString &entry)
+{
+    if (!span.found)
+        return false;
+    const QString inner = text.mid(span.openParen + 1, span.closeParen - span.openParen - 1);
+    const QStringList lines = inner.split(QLatin1Char('\n'));
+    static const QRegularExpression wsRe(QStringLiteral("\\s+"));
+    for (QString line : lines) {
+        const int hashIdx = line.indexOf(QLatin1Char('#'));
+        if (hashIdx >= 0)
+            line.truncate(hashIdx);
+        const QStringList tokens = line.split(wsRe, Qt::SkipEmptyParts);
+        for (QString tok : tokens) {
+            if (tok.size() >= 2 && tok.startsWith(QLatin1Char('"')) && tok.endsWith(QLatin1Char('"')))
+                tok = tok.mid(1, tok.size() - 2);
+            tok.replace(QStringLiteral("${CMAKE_CURRENT_SOURCE_DIR}/"), QString());
+            tok.replace(QStringLiteral("${CMAKE_SOURCE_DIR}/"), QString());
+            if (tok.startsWith(QStringLiteral("./")))
+                tok.remove(0, 2);
+            if (tok == entry)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool insertIntoCMakeBlock(QString &text, const CMakeBlockSpan &span, const QString &entry, const QString &eol)
+{
+    if (!span.found)
+        return false;
+    if (cmakeBlockContainsEntry(text, span, entry))
+        return false;
+
+    const QString inner = text.mid(span.openParen + 1, span.closeParen - span.openParen - 1);
+    if (inner.contains(QLatin1Char('\n'))) {
+        // Detect indentation from existing lines inside the block
+        QString indent = QStringLiteral("    ");
+        const QStringList lines = inner.split(QLatin1Char('\n'));
+        for (int i = lines.size() - 1; i >= 1; --i) {
+            QString ln = lines.at(i);
+            if (ln.endsWith(QLatin1Char('\r')))
+                ln.chop(1);
+            if (!ln.trimmed().isEmpty()) {
+                int spaces = 0;
+                while (spaces < ln.size() && (ln.at(spaces) == QLatin1Char(' ') || ln.at(spaces) == QLatin1Char('\t')))
+                    ++spaces;
+                if (spaces > 0)
+                    indent = ln.left(spaces);
+                break;
+            }
+        }
+
+        const int closeLineStart = text.lastIndexOf(QLatin1Char('\n'), span.closeParen) + 1;
+        const QString beforeClose = text.mid(closeLineStart, span.closeParen - closeLineStart);
+        if (beforeClose.trimmed().isEmpty()) {
+            text.insert(closeLineStart, indent + entry + eol);
+        } else {
+            text.insert(span.closeParen, eol + indent + entry);
+        }
+    } else {
+        text.insert(span.closeParen, QLatin1Char(' ') + entry);
+    }
+    return true;
+}
+
+QString extractCMakeTargetName(const QString &text)
+{
+    static const QRegularExpression exeRe(
+        QStringLiteral("(?m)^[ \\t]*add_executable\\s*\\(\\s*([^\\s\\)#]+)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch m = exeRe.match(text);
+    if (m.hasMatch())
+        return m.captured(1);
+    return QStringLiteral("${CMAKE_PROJECT_NAME}");
+}
+
+} // namespace
+
+QVariantList ProjectManager::listDriversDirectories() const
+{
+    QVariantList result;
+    if (m_rootPath.isEmpty())
+        return result;
+
+    const QDir rootDir(m_rootPath);
+    const QString driversAbs = rootDir.filePath(QStringLiteral("Drivers"));
+    const bool driversExists = QDir(driversAbs).exists();
+
+    QVariantMap rootItem;
+    rootItem[QStringLiteral("name")] = QStringLiteral("Drivers");
+    rootItem[QStringLiteral("relativePath")] = QStringLiteral("Drivers");
+    rootItem[QStringLiteral("path")] = driversAbs;
+    rootItem[QStringLiteral("depth")] = 0;
+    rootItem[QStringLiteral("exists")] = driversExists;
+    rootItem[QStringLiteral("isSystem")] = false;
+    result.append(rootItem);
+
+    if (!driversExists)
+        return result;
+
+    QVariantList userItems;
+    QVariantList systemItems;
+
+    std::function<void(const QString &, int)> scanDir = [&](const QString &absDir, int depth) {
+        if (depth > 4)
+            return;
+        QDir dir(absDir);
+        QFileInfoList dirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::NoSort);
+        std::sort(dirs.begin(), dirs.end(), [](const QFileInfo &a, const QFileInfo &b) {
+            return QString::compare(a.fileName(), b.fileName(), Qt::CaseInsensitive) < 0;
+        });
+
+        for (const QFileInfo &info : dirs) {
+            const QString name = info.fileName();
+            if (name == QStringLiteral(".git") || name == QStringLiteral("build") || name == QStringLiteral("CMakeFiles"))
+                continue;
+
+            const bool isSys = (depth == 1 && isOfficialStDriverFolder(name));
+            QVariantMap item;
+            item[QStringLiteral("name")] = name;
+            item[QStringLiteral("relativePath")] = rootDir.relativeFilePath(info.absoluteFilePath());
+            item[QStringLiteral("path")] = info.absoluteFilePath();
+            item[QStringLiteral("depth")] = depth;
+            item[QStringLiteral("exists")] = true;
+            item[QStringLiteral("isSystem")] = isSys;
+
+            if (isSys) {
+                systemItems.append(item);
+            } else {
+                userItems.append(item);
+                scanDir(info.absoluteFilePath(), depth + 1);
+            }
+        }
+    };
+
+    scanDir(driversAbs, 1);
+
+    for (const QVariant &v : userItems)
+        result.append(v);
+    for (const QVariant &v : systemItems)
+        result.append(v);
+
+    return result;
+}
+
+QVariantMap ProjectManager::createDriverDirectory(const QString &parentRelPath, const QString &folderName)
+{
+    QVariantMap res;
+    if (m_rootPath.isEmpty()) {
+        res[QStringLiteral("ok")] = false;
+        res[QStringLiteral("error")] = QStringLiteral("请先打开项目目录。");
+        return res;
+    }
+
+    const QString cleanFolder = sanitizeRelativeSubPath(folderName);
+    if (cleanFolder.isEmpty()) {
+        res[QStringLiteral("ok")] = false;
+        res[QStringLiteral("error")] = QStringLiteral("请输入有效的目录名称（如 DHT11）。");
+        return res;
+    }
+
+    static const QRegularExpression invalidCharsRe(QStringLiteral("[:*?\"<>|]"));
+    if (invalidCharsRe.match(cleanFolder).hasMatch()) {
+        res[QStringLiteral("ok")] = false;
+        res[QStringLiteral("error")] = QStringLiteral("目录名称包含非法字符。");
+        return res;
+    }
+
+    QString cleanParent = sanitizeRelativeSubPath(parentRelPath);
+    if (cleanParent.isEmpty())
+        cleanParent = QStringLiteral("Drivers");
+
+    const QString relPath = cleanParent + QLatin1Char('/') + cleanFolder;
+    const QDir rootDir(m_rootPath);
+    const QString fullPath = rootDir.filePath(relPath);
+
+    if (QFileInfo::exists(fullPath)) {
+        if (QFileInfo(fullPath).isDir()) {
+            res[QStringLiteral("ok")] = true;
+            res[QStringLiteral("alreadyExisted")] = true;
+            res[QStringLiteral("name")] = QFileInfo(fullPath).fileName();
+            res[QStringLiteral("relativePath")] = relPath;
+            res[QStringLiteral("path")] = QFileInfo(fullPath).absoluteFilePath();
+            return res;
+        }
+        res[QStringLiteral("ok")] = false;
+        res[QStringLiteral("error")] = QStringLiteral("同名文件已存在：%1").arg(relPath);
+        return res;
+    }
+
+    if (!rootDir.mkpath(relPath)) {
+        res[QStringLiteral("ok")] = false;
+        res[QStringLiteral("error")] = QStringLiteral("创建目录失败：%1").arg(relPath);
+        return res;
+    }
+
+    // Expand Drivers and parent path in the tree view
+    const QString driversAbs = QFileInfo(rootDir.filePath(QStringLiteral("Drivers"))).absoluteFilePath();
+    m_expandedDirs.insert(driversAbs);
+    const QString parentAbs = QFileInfo(rootDir.filePath(cleanParent)).absoluteFilePath();
+    m_expandedDirs.insert(parentAbs);
+    markInternalTreeMutation();
+    rebuildTree();
+    syncWatchedDirectories();
+
+    res[QStringLiteral("ok")] = true;
+    res[QStringLiteral("alreadyExisted")] = false;
+    res[QStringLiteral("name")] = QFileInfo(fullPath).fileName();
+    res[QStringLiteral("relativePath")] = relPath;
+    res[QStringLiteral("path")] = QFileInfo(fullPath).absoluteFilePath();
+    return res;
+}
+
+QVariantMap ProjectManager::createDriver(const QString &rawFileName,
+                                         bool createHeader,
+                                         const QString &targetDirRelPath,
+                                         bool updateCMake)
+{
+    QVariantMap res;
+    if (m_rootPath.isEmpty()) {
+        res[QStringLiteral("ok")] = false;
+        res[QStringLiteral("error")] = QStringLiteral("请先打开项目目录。");
+        return res;
+    }
+
+    const QString trimmed = rawFileName.trimmed();
+    if (trimmed.isEmpty() || trimmed.contains(QLatin1Char('/')) || trimmed.contains(QLatin1Char('\\'))) {
+        res[QStringLiteral("ok")] = false;
+        res[QStringLiteral("error")] = QStringLiteral("请输入有效的驱动文件名（例如 dht11 或 dht11.c）。");
+        return res;
+    }
+
+    static const QRegularExpression invalidFileRe(QStringLiteral("[:*?\"<>|]"));
+    if (invalidFileRe.match(trimmed).hasMatch()) {
+        res[QStringLiteral("ok")] = false;
+        res[QStringLiteral("error")] = QStringLiteral("文件名包含非法字符。");
+        return res;
+    }
+
+    QString baseName = trimmed;
+    QString sourceFileName;
+    const QString lower = trimmed.toLower();
+    if (lower.endsWith(QStringLiteral(".c"))) {
+        baseName = trimmed.chopped(2);
+        sourceFileName = trimmed;
+    } else if (lower.endsWith(QStringLiteral(".cpp"))) {
+        baseName = trimmed.chopped(4);
+        sourceFileName = trimmed;
+    } else if (lower.endsWith(QStringLiteral(".cc"))) {
+        baseName = trimmed.chopped(3);
+        sourceFileName = trimmed;
+    } else if (lower.endsWith(QStringLiteral(".h"))) {
+        baseName = trimmed.chopped(2);
+        sourceFileName = baseName + QStringLiteral(".c");
+    } else {
+        sourceFileName = baseName + QStringLiteral(".c");
+    }
+
+    if (baseName.isEmpty() || baseName == QStringLiteral(".") || baseName == QStringLiteral("..")) {
+        res[QStringLiteral("ok")] = false;
+        res[QStringLiteral("error")] = QStringLiteral("请输入有效的驱动名称（例如 dht11）。");
+        return res;
+    }
+
+    const QString headerFileName = baseName + QStringLiteral(".h");
+
+    QString cleanTargetRel = sanitizeRelativeSubPath(targetDirRelPath);
+    if (cleanTargetRel.isEmpty())
+        cleanTargetRel = QStringLiteral("Drivers");
+
+    const QDir rootDir(m_rootPath);
+    if (!rootDir.exists(cleanTargetRel) && !rootDir.mkpath(cleanTargetRel)) {
+        res[QStringLiteral("ok")] = false;
+        res[QStringLiteral("error")] = QStringLiteral("无法创建目标目录：%1").arg(cleanTargetRel);
+        return res;
+    }
+
+    const QString targetDirAbs = QFileInfo(rootDir.filePath(cleanTargetRel)).absoluteFilePath();
+    const QDir targetDir(targetDirAbs);
+
+    const QString sourceAbs = targetDir.filePath(sourceFileName);
+    const QString headerAbs = targetDir.filePath(headerFileName);
+    const QString sourceRel = cleanTargetRel + QLatin1Char('/') + sourceFileName;
+    const QString headerRel = cleanTargetRel + QLatin1Char('/') + headerFileName;
+
+    if (QFileInfo::exists(sourceAbs)) {
+        res[QStringLiteral("ok")] = false;
+        res[QStringLiteral("error")] = QStringLiteral("源文件已存在：%1").arg(sourceRel);
+        return res;
+    }
+    if (createHeader && QFileInfo::exists(headerAbs)) {
+        res[QStringLiteral("ok")] = false;
+        res[QStringLiteral("error")] = QStringLiteral("头文件已存在：%1").arg(headerRel);
+        return res;
+    }
+
+    const QString guard = toHeaderGuard(baseName);
+    const QString fnPrefix = toFunctionPrefix(baseName);
+
+    // 1. Create .h header if requested
+    if (createHeader) {
+        QFile hFile(headerAbs);
+        if (!hFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            res[QStringLiteral("ok")] = false;
+            res[QStringLiteral("error")] = QStringLiteral("创建头文件失败：%1").arg(hFile.errorString());
+            return res;
+        }
+        const QString hContent = QStringLiteral(
+            "#ifndef %1\n"
+            "#define %1\n"
+            "\n"
+            "#ifdef __cplusplus\n"
+            "extern \"C\" {\n"
+            "#endif\n"
+            "\n"
+            "#include <stdint.h>\n"
+            "\n"
+            "void %2_Init(void);\n"
+            "\n"
+            "#ifdef __cplusplus\n"
+            "}\n"
+            "#endif\n"
+            "\n"
+            "#endif /* %1 */\n"
+        ).arg(guard, fnPrefix);
+        hFile.write(hContent.toUtf8());
+        hFile.close();
+    }
+
+    // 2. Create .c source file
+    {
+        QFile cFile(sourceAbs);
+        if (!cFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            res[QStringLiteral("ok")] = false;
+            res[QStringLiteral("error")] = QStringLiteral("创建源文件失败：%1").arg(cFile.errorString());
+            return res;
+        }
+        QString cContent;
+        if (createHeader) {
+            cContent = QStringLiteral(
+                "#include \"%1\"\n"
+                "\n"
+                "void %2_Init(void)\n"
+                "{\n"
+                "    /* TODO: implement %3 initialization */\n"
+                "}\n"
+            ).arg(headerFileName, fnPrefix, baseName);
+        } else {
+            cContent = QStringLiteral(
+                "#include <stdint.h>\n"
+                "\n"
+                "void %1_Init(void)\n"
+                "{\n"
+                "    /* TODO: implement %2 initialization */\n"
+                "}\n"
+            ).arg(fnPrefix, baseName);
+        }
+        cFile.write(cContent.toUtf8());
+        cFile.close();
+    }
+
+    // 3. Automatically update root CMakeLists.txt
+    bool cmakeUpdated = false;
+    bool addedSourceToCMake = false;
+    bool addedIncludeToCMake = false;
+    QString cmakeWarning;
+    const QString cmakePath = rootDir.filePath(QStringLiteral("CMakeLists.txt"));
+
+    if (updateCMake) {
+        QFile cmakeFile(cmakePath);
+        if (!cmakeFile.exists()) {
+            cmakeWarning = QStringLiteral("项目根目录未找到 CMakeLists.txt，已跳过自动同步。");
+        } else if (!cmakeFile.open(QIODevice::ReadOnly)) {
+            cmakeWarning = QStringLiteral("无法读取 CMakeLists.txt：%1").arg(cmakeFile.errorString());
+        } else {
+            const QByteArray raw = cmakeFile.readAll();
+            cmakeFile.close();
+
+            const bool hasCrlf = raw.contains("\r\n");
+            const QString eol = hasCrlf ? QStringLiteral("\r\n") : QStringLiteral("\n");
+            QString text = QString::fromUtf8(raw);
+
+            // 3a. Insert include directory (e.g. Drivers/DHT11)
+            static const QRegularExpression targetIncRe(
+                QStringLiteral("(?m)^[ \\t]*target_include_directories\\s*\\("),
+                QRegularExpression::CaseInsensitiveOption);
+            static const QRegularExpression incDirsRe(
+                QStringLiteral("(?m)^[ \\t]*include_directories\\s*\\("),
+                QRegularExpression::CaseInsensitiveOption);
+
+            CMakeBlockSpan incSpan = findCMakeCommandBlock(text, targetIncRe);
+            if (!incSpan.found)
+                incSpan = findCMakeCommandBlock(text, incDirsRe);
+
+            if (incSpan.found) {
+                addedIncludeToCMake = insertIntoCMakeBlock(text, incSpan, cleanTargetRel, eol);
+            } else {
+                const QString targetName = extractCMakeTargetName(text);
+                if (!text.endsWith(QLatin1Char('\n')))
+                    text.append(eol);
+                text.append(eol);
+                text.append(QStringLiteral("target_include_directories(") + targetName + QStringLiteral(" PRIVATE") + eol);
+                text.append(QStringLiteral("    ") + cleanTargetRel + eol);
+                text.append(QStringLiteral(")") + eol);
+                addedIncludeToCMake = true;
+            }
+
+            // 3b. Insert source file (e.g. Drivers/DHT11/dht11.c)
+            static const QRegularExpression targetSrcRe(
+                QStringLiteral("(?m)^[ \\t]*target_sources\\s*\\("),
+                QRegularExpression::CaseInsensitiveOption);
+            static const QRegularExpression globUserSrcRe(
+                QStringLiteral("(?m)^[ \\t]*file\\s*\\(\\s*GLOB(?:_RECURSE)?\\s+USER_SOURCES\\b"),
+                QRegularExpression::CaseInsensitiveOption);
+            static const QRegularExpression globGenericSrcRe(
+                QStringLiteral("(?m)^[ \\t]*file\\s*\\(\\s*GLOB(?:_RECURSE)?\\s+(?:APP_SOURCES|DRIVER_SOURCES|C_SOURCES|SOURCES)\\b"),
+                QRegularExpression::CaseInsensitiveOption);
+            static const QRegularExpression setSrcRe(
+                QStringLiteral("(?m)^[ \\t]*set\\s*\\(\\s*(?:USER_SOURCES|APP_SOURCES|DRIVER_SOURCES|C_SOURCES|SOURCES)\\b"),
+                QRegularExpression::CaseInsensitiveOption);
+            static const QRegularExpression addExeRe(
+                QStringLiteral("(?m)^[ \\t]*add_executable\\s*\\("),
+                QRegularExpression::CaseInsensitiveOption);
+
+            CMakeBlockSpan srcSpan = findCMakeCommandBlock(text, targetSrcRe);
+            if (!srcSpan.found)
+                srcSpan = findCMakeCommandBlock(text, globUserSrcRe);
+            if (!srcSpan.found)
+                srcSpan = findCMakeCommandBlock(text, globGenericSrcRe);
+            if (!srcSpan.found)
+                srcSpan = findCMakeCommandBlock(text, setSrcRe);
+            if (!srcSpan.found)
+                srcSpan = findCMakeCommandBlock(text, addExeRe);
+
+            if (srcSpan.found) {
+                addedSourceToCMake = insertIntoCMakeBlock(text, srcSpan, sourceRel, eol);
+            } else {
+                const QString targetName = extractCMakeTargetName(text);
+                if (!text.endsWith(QLatin1Char('\n')))
+                    text.append(eol);
+                text.append(eol);
+                text.append(QStringLiteral("target_sources(") + targetName + QStringLiteral(" PRIVATE") + eol);
+                text.append(QStringLiteral("    ") + sourceRel + eol);
+                text.append(QStringLiteral(")") + eol);
+                addedSourceToCMake = true;
+            }
+
+            if (addedIncludeToCMake || addedSourceToCMake) {
+                QFile outFile(cmakePath);
+                if (outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    outFile.write(text.toUtf8());
+                    outFile.close();
+                    cmakeUpdated = true;
+                    recordOpenFileStamp(QFileInfo(cmakePath).absoluteFilePath(), true);
+                } else {
+                    cmakeWarning = QStringLiteral("写入 CMakeLists.txt 失败：%1").arg(outFile.errorString());
+                }
+            }
+        }
+    }
+
+    // Expand every ancestor folder from Drivers down to targetDir in the project tree
+    const QStringList segs = cleanTargetRel.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    QString accum;
+    for (const QString &seg : segs) {
+        accum = accum.isEmpty() ? seg : (accum + QLatin1Char('/') + seg);
+        m_expandedDirs.insert(QFileInfo(rootDir.filePath(accum)).absoluteFilePath());
+    }
+    markInternalTreeMutation();
+    rebuildTree();
+    syncWatchedDirectories();
+
+    res[QStringLiteral("ok")] = true;
+    res[QStringLiteral("sourceName")] = sourceFileName;
+    res[QStringLiteral("sourcePath")] = QFileInfo(sourceAbs).absoluteFilePath();
+    res[QStringLiteral("sourceRelativePath")] = sourceRel;
+    res[QStringLiteral("headerCreated")] = createHeader;
+    res[QStringLiteral("headerName")] = createHeader ? headerFileName : QString();
+    res[QStringLiteral("headerPath")] = createHeader ? QFileInfo(headerAbs).absoluteFilePath() : QString();
+    res[QStringLiteral("headerRelativePath")] = createHeader ? headerRel : QString();
+    res[QStringLiteral("targetDirRelativePath")] = cleanTargetRel;
+    res[QStringLiteral("cmakeUpdated")] = cmakeUpdated;
+    res[QStringLiteral("cmakePath")] = QFileInfo(cmakePath).absoluteFilePath();
+    res[QStringLiteral("addedSourceToCMake")] = addedSourceToCMake;
+    res[QStringLiteral("addedIncludeToCMake")] = addedIncludeToCMake;
+    res[QStringLiteral("cmakeWarning")] = cmakeWarning;
+    return res;
+}
+
+void ProjectManager::markInternalTreeMutation()
+{
+    m_lastInternalTreeOpMs = QDateTime::currentMSecsSinceEpoch();
+}
+
+void ProjectManager::recordOpenFileStamp(const QString &filePath, bool markInternalWrite)
+{
+    if (filePath.isEmpty())
+        return;
+    const QFileInfo fi(filePath);
+    const QString absPath = fi.absoluteFilePath();
+    if (markInternalWrite)
+        m_internalWriteMs.insert(absPath, QDateTime::currentMSecsSinceEpoch());
+    FileStamp st;
+    st.exists = fi.exists() && fi.isFile();
+    st.mtimeMs = st.exists ? fi.lastModified().toMSecsSinceEpoch() : -1;
+    st.size = st.exists ? fi.size() : -1;
+    m_openFileStamps.insert(absPath, st);
+}
+
+void ProjectManager::syncWatchedDirectories()
+{
+    if (m_rootPath.isEmpty() || !QDir(m_rootPath).exists())
+        return;
+
+    constexpr int kMaxWatchedDirs = 256;
+    QSet<QString> desired;
+    desired.insert(m_rootPath);
+
+    auto shouldSkipDirName = [](const QString &name) -> bool {
+        return name == QStringLiteral(".git")
+            || name == QStringLiteral("build")
+            || name.startsWith(QStringLiteral("cmake-build-"))
+            || name == QStringLiteral("CMakeFiles")
+            || name == QStringLiteral(".qtcreator")
+            || name == QStringLiteral("node_modules");
+    };
+
+    // Breadth-first scan so top-level & user directories are always prioritized
+    QStringList queue;
+    queue.append(m_rootPath);
+    int head = 0;
+    while (head < queue.size() && desired.size() < kMaxWatchedDirs) {
+        const QString cur = queue.at(head++);
+        QDir dir(cur);
+        const QFileInfoList subdirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+        for (const QFileInfo &sub : subdirs) {
+            if (shouldSkipDirName(sub.fileName()))
+                continue;
+            const QString absSub = sub.absoluteFilePath();
+            if (!desired.contains(absSub)) {
+                desired.insert(absSub);
+                queue.append(absSub);
+                if (desired.size() >= kMaxWatchedDirs)
+                    break;
+            }
+        }
+    }
+
+    // Always also watch parent directories of currently open files (handles atomic save-and-rename)
+    for (const QString &openPath : std::as_const(m_openFilePaths)) {
+        const QString parentDir = QFileInfo(openPath).absolutePath();
+        if (!parentDir.isEmpty() && QDir(parentDir).exists())
+            desired.insert(parentDir);
+    }
+
+    const QStringList currentlyWatched = m_fsWatcher.directories();
+    QSet<QString> currentSet(currentlyWatched.cbegin(), currentlyWatched.cend());
+
+    QStringList toRemove;
+    for (const QString &d : currentlyWatched) {
+        if (!desired.contains(d))
+            toRemove.append(d);
+    }
+    if (!toRemove.isEmpty())
+        m_fsWatcher.removePaths(toRemove);
+
+    QStringList toAdd;
+    for (const QString &d : desired) {
+        if (!currentSet.contains(d))
+            toAdd.append(d);
+    }
+    if (!toAdd.isEmpty())
+        m_fsWatcher.addPaths(toAdd);
+
+    // Refresh directory mtime snapshot for fast focus-regain diffing
+    m_watchedDirMtimes.clear();
+    for (const QString &d : desired) {
+        const QFileInfo fi(d);
+        if (fi.exists())
+            m_watchedDirMtimes.insert(d, fi.lastModified().toMSecsSinceEpoch());
+    }
+}
+
+void ProjectManager::setWatchedOpenFiles(const QStringList &filePaths)
+{
+    QStringList cleaned;
+    QSet<QString> desiredFiles;
+    for (const QString &p : filePaths) {
+        if (p.isEmpty())
+            continue;
+        const QString abs = QFileInfo(p).absoluteFilePath();
+        if (!desiredFiles.contains(abs)) {
+            desiredFiles.insert(abs);
+            cleaned.append(abs);
+        }
+    }
+
+    m_openFilePaths = cleaned;
+
+    // Remove stale stamps for closed tabs, seed stamps for newly opened tabs
+    for (auto it = m_openFileStamps.begin(); it != m_openFileStamps.end();) {
+        if (!desiredFiles.contains(it.key()))
+            it = m_openFileStamps.erase(it);
+        else
+            ++it;
+    }
+    for (const QString &abs : std::as_const(m_openFilePaths)) {
+        if (!m_openFileStamps.contains(abs))
+            recordOpenFileStamp(abs, false);
+    }
+
+    // Sync QFileSystemWatcher file watches
+    const QStringList currentlyWatched = m_fsWatcher.files();
+    QSet<QString> currentSet(currentlyWatched.cbegin(), currentlyWatched.cend());
+
+    QStringList toRemove;
+    for (const QString &f : currentlyWatched) {
+        if (!desiredFiles.contains(f))
+            toRemove.append(f);
+    }
+    if (!toRemove.isEmpty())
+        m_fsWatcher.removePaths(toRemove);
+
+    QStringList toAdd;
+    for (const QString &f : std::as_const(m_openFilePaths)) {
+        if (!currentSet.contains(f) && QFileInfo::exists(f))
+            toAdd.append(f);
+    }
+    if (!toAdd.isEmpty())
+        m_fsWatcher.addPaths(toAdd);
+
+    if (!m_rootPath.isEmpty())
+        syncWatchedDirectories();
+}
+
+void ProjectManager::handleDirectoryChanged(const QString &dirPath)
+{
+    if (m_rootPath.isEmpty())
+        return;
+
+    m_treeDebounceTimer.start();
+
+    // If any open file lives inside this directory, also check open files (atomic replace editors)
+    for (const QString &openPath : std::as_const(m_openFilePaths)) {
+        if (QFileInfo(openPath).absolutePath() == dirPath) {
+            m_fileDebounceTimer.start();
+            break;
+        }
+    }
+}
+
+void ProjectManager::handleFileChanged(const QString &filePath)
+{
+    Q_UNUSED(filePath)
+    if (m_openFilePaths.isEmpty())
+        return;
+    m_fileDebounceTimer.start();
+}
+
+void ProjectManager::checkOpenFilesForExternalChanges()
+{
+    if (m_openFilePaths.isEmpty())
+        return;
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const QStringList watchedNow = m_fsWatcher.files();
+    QSet<QString> watchedSet(watchedNow.cbegin(), watchedNow.cend());
+
+    const QStringList snapshot = m_openFilePaths;
+    for (const QString &absPath : snapshot) {
+        QFileInfo fi(absPath);
+        fi.refresh();
+        const bool existsNow = fi.exists() && fi.isFile();
+        const qint64 mtimeNow = existsNow ? fi.lastModified().toMSecsSinceEpoch() : -1;
+        const qint64 sizeNow = existsNow ? fi.size() : -1;
+
+        // Re-watch file if atomic replace dropped its inode watch
+        if (existsNow && !watchedSet.contains(absPath)) {
+            m_fsWatcher.addPath(absPath);
+            watchedSet.insert(absPath);
+        }
+
+        const FileStamp prev = m_openFileStamps.value(absPath);
+        const bool changed = (existsNow != prev.exists)
+                             || (existsNow && (mtimeNow != prev.mtimeMs || sizeNow != prev.size));
+        if (!changed)
+            continue;
+
+        FileStamp updated{existsNow, mtimeNow, sizeNow};
+        m_openFileStamps.insert(absPath, updated);
+
+        // Ignore our own very recent write
+        const qint64 lastInternal = m_internalWriteMs.value(absPath, 0);
+        if (lastInternal > 0 && (now - lastInternal) < 600)
+            continue;
+
+        emit externalFileChanged(absPath, existsNow);
+    }
+}
+
+void ProjectManager::checkExternalChanges()
+{
+    if (m_rootPath.isEmpty())
+        return;
+
+    checkOpenFilesForExternalChanges();
+
+    // Fast check if any watched directory was modified or deleted while window was inactive
+    bool treeChanged = false;
+    for (auto it = m_watchedDirMtimes.cbegin(); it != m_watchedDirMtimes.cend(); ++it) {
+        QFileInfo fi(it.key());
+        fi.refresh();
+        if (!fi.exists() || fi.lastModified().toMSecsSinceEpoch() != it.value()) {
+            treeChanged = true;
+            break;
+        }
+    }
+
+    if (treeChanged) {
+        for (auto it = m_expandedDirs.begin(); it != m_expandedDirs.end();) {
+            if (!QDir(*it).exists())
+                it = m_expandedDirs.erase(it);
+            else
+                ++it;
+        }
+        syncWatchedDirectories();
+        rebuildTree();
+        emit externalTreeChanged();
+    }
 }

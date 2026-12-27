@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QObject>
 #include <QQuickTextDocument>
 #include <QRegularExpression>
@@ -39,11 +40,23 @@ public:
 
     Q_INVOKABLE void prepareForFile(const QString &name);
     Q_INVOKABLE void refreshDocumentView();
+    Q_INVOKABLE void invalidateProjectCaches();
+    Q_INVOKABLE void updateOpenBuffer(const QString &filePath, const QString &content);
+    Q_INVOKABLE void removeOpenBuffer(const QString &filePath);
+    Q_INVOKABLE void clearOpenBuffers();
     Q_INVOKABLE QVariantMap findMatchingBracket(const QString &text, int cursorPos) const;
-    Q_INVOKABLE QVariantList completionsFor(const QString &text, int cursorPos, const QString &projectRoot, bool forceTrigger = false) const;
+    Q_INVOKABLE QVariantList completionsFor(const QString &text,
+                                            int cursorPos,
+                                            const QString &projectRoot,
+                                            bool forceTrigger = false,
+                                            const QString &currentFilePath = QString()) const;
     Q_INVOKABLE QVariantMap prefixInfo(const QString &text, int cursorPos) const;
     Q_INVOKABLE QVariantMap lineColumnAt(const QString &text, int cursorPos) const;
     Q_INVOKABLE QVariantMap resolveSymbolAt(const QString &text,
+                                            int cursorPos,
+                                            const QString &currentFilePath,
+                                            const QString &projectRoot) const;
+    Q_INVOKABLE QVariantMap signatureHelpAt(const QString &text,
                                             int cursorPos,
                                             const QString &currentFilePath,
                                             const QString &projectRoot) const;
@@ -56,6 +69,12 @@ signals:
 private:
     class SyntaxHighlighter;
 
+    struct CachedHeaderSymbols {
+        qint64 mtimeMs = -1;
+        qint64 fileSize = -1;
+        QVariantList symbols;
+    };
+
     QString detectLanguage(const QString &name) const;
     void rebuildHighlighter();
 
@@ -64,4 +83,8 @@ private:
     QString m_fileName;
     QString m_language = QStringLiteral("plain");
     bool m_darkMode = false;
+    QHash<QString, QString> m_openBuffers;
+    mutable QString m_sigCacheRoot;
+    mutable QHash<QString, QVariantMap> m_sigCache;
+    mutable QHash<QString, CachedHeaderSymbols> m_headerSymbolCache;
 };

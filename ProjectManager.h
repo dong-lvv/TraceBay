@@ -1,8 +1,12 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QFileSystemWatcher>
+#include <QHash>
 #include <QSet>
 #include <QString>
+#include <QStringList>
+#include <QTimer>
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
@@ -66,9 +70,20 @@ public:
                                           bool wholeWord = false,
                                           bool useRegex = false) const;
 
+    Q_INVOKABLE QVariantList listDriversDirectories() const;
+    Q_INVOKABLE QVariantMap createDriverDirectory(const QString &parentRelPath, const QString &folderName);
+    Q_INVOKABLE QVariantMap createDriver(const QString &rawFileName,
+                                         bool createHeader,
+                                         const QString &targetDirRelPath,
+                                         bool updateCMake = true);
+    Q_INVOKABLE void setWatchedOpenFiles(const QStringList &filePaths);
+    Q_INVOKABLE void checkExternalChanges();
+
 signals:
     void rootPathChanged();
     void recentProjectsChanged();
+    void externalTreeChanged();
+    void externalFileChanged(const QString &filePath, bool exists);
 
 private:
     struct TreeNode {
@@ -80,6 +95,12 @@ private:
         bool expanded = false;
     };
 
+    struct FileStamp {
+        bool exists = false;
+        qint64 mtimeMs = -1;
+        qint64 size = -1;
+    };
+
     QVector<TreeNode> readDirectoryEntries(const QString &dirPath, int depth) const;
     void rebuildTree();
     void appendChildrenRecursive(const QString &dirPath, int depth);
@@ -87,10 +108,25 @@ private:
     void saveRecentProjects() const;
     void recordRecentProject(const QString &canonicalPath);
     void rebuildRecentModel();
+    void syncWatchedDirectories();
+    void checkOpenFilesForExternalChanges();
+    void recordOpenFileStamp(const QString &filePath, bool markInternalWrite = false);
+    void markInternalTreeMutation();
+    void handleDirectoryChanged(const QString &dirPath);
+    void handleFileChanged(const QString &filePath);
 
     QString m_rootPath;
     QVector<TreeNode> m_nodes;
     QSet<QString> m_expandedDirs;
     QStringList m_recentPaths;
     QVariantList m_recentProjects;
+
+    QFileSystemWatcher m_fsWatcher;
+    QTimer m_treeDebounceTimer;
+    QTimer m_fileDebounceTimer;
+    QStringList m_openFilePaths;
+    mutable QHash<QString, FileStamp> m_openFileStamps;
+    mutable QHash<QString, qint64> m_internalWriteMs;
+    QHash<QString, qint64> m_watchedDirMtimes;
+    qint64 m_lastInternalTreeOpMs = 0;
 };

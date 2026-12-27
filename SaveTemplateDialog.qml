@@ -120,7 +120,7 @@ Popup {
 
                 Text {
                     Layout.fillWidth: true
-                    text: qsTr("将自动过滤 build/、.git/ 及 .elf/.bin/.o 等构建产物，并保存到“我的模板”库供新建项目复用。")
+                    text: qsTr("将自动过滤 build/、.git/ 及 .elf/.bin/.o 等构建产物，按芯片系列子目录（f1/f4/f7 等）保存到设置的模板目录。")
                     font.pixelSize: 11
                     color: Theme.textMuted
                     wrapMode: Text.WordWrap
@@ -168,23 +168,71 @@ Popup {
                     color: Theme.textSecondary
                 }
 
-                TextField {
-                    id: familyField
+                ColumnLayout {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 32
-                    font.family: Theme.monoFont
-                    font.pixelSize: 12
-                    color: Theme.textPrimary
-                    placeholderTextColor: Theme.textMuted
-                    placeholderText: qsTr("例如：STM32F1 / STM32F4 / STM32H7")
-                    leftPadding: 10
-                    rightPadding: 10
-                    selectByMouse: true
-                    background: Rectangle {
-                        radius: 6
-                        color: Theme.inputBg
-                        border.width: 1
-                        border.color: familyField.activeFocus ? Theme.accent : Theme.borderStrong
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Repeater {
+                            model: ["f1", "f4", "f7", "g4", "h7"]
+
+                            delegate: Rectangle {
+                                id: seriesChip
+                                required property string modelData
+                                readonly property bool active: root.templateManager
+                                    && root.templateManager.seriesFolderFor(familyField.text) === modelData
+
+                                Layout.preferredWidth: chipText.implicitWidth + 14
+                                Layout.preferredHeight: 22
+                                radius: 4
+                                color: active ? Theme.accentSoft : (chipMouse.containsMouse ? Theme.hoverBg : Theme.surfaceSubtle)
+                                border.width: active ? 1 : 0
+                                border.color: Theme.accent
+
+                                Text {
+                                    id: chipText
+                                    anchors.centerIn: parent
+                                    text: seriesChip.modelData.toUpperCase()
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: 11
+                                    font.weight: seriesChip.active ? Font.DemiBold : Font.Normal
+                                    color: seriesChip.active ? Theme.accent : Theme.textSecondary
+                                }
+
+                                MouseArea {
+                                    id: chipMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: familyField.text = "STM32" + seriesChip.modelData.toUpperCase()
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+                    }
+
+                    TextField {
+                        id: familyField
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 32
+                        font.family: Theme.monoFont
+                        font.pixelSize: 12
+                        color: Theme.textPrimary
+                        placeholderTextColor: Theme.textMuted
+                        placeholderText: qsTr("例如：STM32F1 / f1 / f4 / f7 / h7")
+                        leftPadding: 10
+                        rightPadding: 10
+                        selectByMouse: true
+                        background: Rectangle {
+                            radius: 6
+                            color: Theme.inputBg
+                            border.width: 1
+                            border.color: familyField.activeFocus ? Theme.accent : Theme.borderStrong
+                        }
                     }
                 }
 
@@ -272,7 +320,12 @@ Popup {
 
             Text {
                 Layout.fillWidth: true
-                text: qsTr("保存位置：") + (root.templateManager ? root.templateManager.userTemplatesDir : "")
+                text: {
+                    if (!root.templateManager)
+                        return ""
+                    let sub = root.templateManager.seriesFolderFor(familyField.text)
+                    return qsTr("保存位置：") + root.templateManager.templatesRootDir + "/" + sub + "/"
+                }
                 font.family: Theme.monoFont
                 font.pixelSize: 11
                 color: Theme.textMuted

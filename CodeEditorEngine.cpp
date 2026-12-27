@@ -1,6 +1,7 @@
 #include "CodeEditorEngine.h"
 
 #include <QColor>
+#include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -421,6 +422,40 @@ void CodeEditorEngine::refreshDocumentView()
     doc->markContentsDirty(0, doc->characterCount());
 }
 
+void CodeEditorEngine::invalidateProjectCaches()
+{
+    m_sigCache.clear();
+    m_headerSymbolCache.clear();
+}
+
+void CodeEditorEngine::updateOpenBuffer(const QString &filePath, const QString &content)
+{
+    if (filePath.isEmpty())
+        return;
+    const QString canon = QFileInfo(filePath).canonicalFilePath();
+    const QString key = canon.isEmpty() ? QDir::cleanPath(filePath) : canon;
+    m_openBuffers.insert(key, content);
+    m_sigCache.clear();
+    m_headerSymbolCache.remove(key);
+}
+
+void CodeEditorEngine::removeOpenBuffer(const QString &filePath)
+{
+    if (filePath.isEmpty())
+        return;
+    const QString canon = QFileInfo(filePath).canonicalFilePath();
+    const QString key = canon.isEmpty() ? QDir::cleanPath(filePath) : canon;
+    m_openBuffers.remove(key);
+    m_headerSymbolCache.remove(key);
+}
+
+void CodeEditorEngine::clearOpenBuffers()
+{
+    m_openBuffers.clear();
+    m_sigCache.clear();
+    m_headerSymbolCache.clear();
+}
+
 bool CodeEditorEngine::darkMode() const
 {
     return m_darkMode;
@@ -676,8 +711,299 @@ QVariantMap CodeEditorEngine::lineColumnAt(const QString &text, int cursorPos) c
     return map;
 }
 
+namespace {
+struct IncludeCompletionContext {
+    bool active = false;
+    QChar openDelim;
+    QChar closeDelim;
+    int start = 0;
+    int end = 0;
+    QString prefix;
+    bool hasClosingDelim = false;
+};
+
+IncludeCompletionContext detectIncludeContext(const QString &text, int cursorPos)
+{
+    IncludeCompletionContext ctx;
+    const int clamped = qBound(0, cursorPos, text.length());
+    const int lineStart = (clamped > 0) ? (text.lastIndexOf(QLatin1Char('\n'), clamped - 1) + 1) : 0;
+    const QString before = text.mid(lineStart, clamped - lineStart);
+
+    static const QRegularExpression incRe(QStringLiteral("^\\s*#\\s*include\\s*([\"<])([^\"<>\\r\\n]*)$"));
+    const QRegularExpressionMatch m = incRe.match(before);
+    if (!m.hasMatch())
+        return ctx;
+
+    ctx.active = true;
+    ctx.openDelim = m.captured(1).at(0);
+    ctx.closeDelim = (ctx.openDelim == QLatin1Char('"')) ? QLatin1Char('"') : QLatin1Char('>');
+    ctx.prefix = m.captured(2);
+    ctx.start = clamped - ctx.prefix.length();
+    ctx.end = clamped;
+    ctx.hasClosingDelim = (clamped < text.length() && text.at(clamped) == ctx.closeDelim);
+    return ctx;
+}
+
+bool isOfficialStDriverPath(const QString &relPath)
+{
+    const QString norm = relPath;
+    if (norm.startsWith(QStringLiteral("Drivers/CMSIS/"), Qt::CaseInsensitive)
+        || norm.compare(QStringLiteral("Drivers/CMSIS"), Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    static const QRegularExpression halPathRe(
+        QStringLiteral("^Drivers/STM32[A-Za-z0-9]+_HAL_Driver(/|$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return halPathRe.match(norm).hasMatch();
+}
+
+QString stripCCommentsKeepNewlines(const QString &src)
+{
+    QString out;
+    out.reserve(src.size());
+    const int n = src.size();
+    int i = 0;
+    while (i < n) {
+        const QChar c = src.at(i);
+        const QChar next = (i + 1 < n) ? src.at(i + 1) : QChar();
+        if (c == QLatin1Char('/') && next == QLatin1Char('/')) {
+            i += 2;
+            while (i < n && src.at(i) != QLatin1Char('\n'))
+                ++i;
+            continue;
+        }
+        if (c == QLatin1Char('/') && next == QLatin1Char('*')) {
+            i += 2;
+            while (i < n) {
+                if (src.at(i) == QLatin1Char('\n'))
+                    out.append(QLatin1Char('\n'));
+                if (i + 1 < n && src.at(i) == QLatin1Char('*') && src.at(i + 1) == QLatin1Char('/')) {
+                    i += 2;
+                    break;
+                }
+                ++i;
+            }
+            continue;
+        }
+        out.append(c);
+        ++i;
+    }
+    return out;
+}
+
+bool isCControlKeyword(const QString &w)
+{
+    static const QSet<QString> kKeywords = {
+        QStringLiteral("if"), QStringLiteral("else"), QStringLiteral("for"), QStringLiteral("while"),
+        QStringLiteral("do"), QStringLiteral("switch"), QStringLiteral("case"), QStringLiteral("default"),
+        QStringLiteral("return"), QStringLiteral("sizeof"), QStringLiteral("typeof"), QStringLiteral("typedef"),
+        QStringLiteral("struct"), QStringLiteral("enum"), QStringLiteral("union"), QStringLiteral("extern"),
+        QStringLiteral("static"), QStringLiteral("inline"), QStringLiteral("const"), QStringLiteral("volatile"),
+        QStringLiteral("defined"), QStringLiteral("__attribute__")
+    };
+    return kKeywords.contains(w);
+}
+
+QVariantList extractHeaderSymbols(const QString &rawContent, const QString &headerFileName)
+{
+    QVariantList items;
+    QSet<QString> localSeen;
+
+    const QString clean = stripCCommentsKeepNewlines(rawContent);
+
+    auto addItem = [&](const QString &label,
+                       const QString &insertText,
+                       const QString &kind,
+                       const QString &detail,
+                       int cursorOffset) {
+        if (label.length() < 2 || localSeen.contains(label) || isCControlKeyword(label))
+            return;
+        localSeen.insert(label);
+        QVariantMap m;
+        m[QStringLiteral("label")] = label;
+        m[QStringLiteral("insertText")] = insertText;
+        m[QStringLiteral("kind")] = kind;
+        m[QStringLiteral("detail")] = detail;
+        m[QStringLiteral("cursorOffset")] = cursorOffset;
+        items.append(m);
+    };
+
+    // 1. Macros (#define NAME or #define NAME(args...)) — skip include guards
+    static const QRegularExpression defineRe(
+        QStringLiteral("^[ \\t]*#[ \\t]*define[ \\t]+([A-Za-z_][A-Za-z0-9_]*)(\\(([^)\\n]*)\\))?"),
+        QRegularExpression::MultilineOption);
+    static const QRegularExpression guardRe(QStringLiteral("^_{0,2}[A-Z0-9_]+_H_{0,2}$"));
+    QRegularExpressionMatchIterator mit = defineRe.globalMatch(clean);
+    while (mit.hasNext()) {
+        const QRegularExpressionMatch m = mit.next();
+        const QString name = m.captured(1);
+        if (guardRe.match(name).hasMatch())
+            continue;
+        if (!m.captured(2).isEmpty()) {
+            const QString params = m.captured(3).simplified();
+            const int offset = params.isEmpty() ? 0 : -1;
+            addItem(name, name + QStringLiteral("()"), QStringLiteral("M"), headerFileName, offset);
+        } else {
+            addItem(name, name, QStringLiteral("M"), headerFileName, 0);
+        }
+    }
+
+    // 2. Typedef names (struct/enum/union typedefs & simple typedefs)
+    static const QRegularExpression typedefBraceRe(QStringLiteral("\\}[ \\t]*([A-Za-z_][A-Za-z0-9_]*)[ \\t]*;"));
+    QRegularExpressionMatchIterator tbit = typedefBraceRe.globalMatch(clean);
+    while (tbit.hasNext()) {
+        const QString tName = tbit.next().captured(1);
+        addItem(tName, tName, QStringLiteral("T"), headerFileName, 0);
+    }
+
+    static const QRegularExpression typedefSimpleRe(
+        QStringLiteral("^[ \\t]*typedef\\b[^;{}]+\\b([A-Za-z_][A-Za-z0-9_]*)[ \\t]*;"),
+        QRegularExpression::MultilineOption);
+    QRegularExpressionMatchIterator tsit = typedefSimpleRe.globalMatch(clean);
+    while (tsit.hasNext()) {
+        const QString tName = tsit.next().captured(1);
+        addItem(tName, tName, QStringLiteral("T"), headerFileName, 0);
+    }
+
+    // 3. Remove preprocessor lines & brace bodies so multi-line function prototypes and extern vars parse cleanly
+    QString declText;
+    declText.reserve(clean.size());
+    const QStringList lines = clean.split(QLatin1Char('\n'));
+    bool inContinuedMacro = false;
+    for (const QString &ln : lines) {
+        const QString trimmed = ln.trimmed();
+        if (inContinuedMacro) {
+            inContinuedMacro = trimmed.endsWith(QLatin1Char('\\'));
+            declText.append(QLatin1Char('\n'));
+            continue;
+        }
+        if (trimmed.startsWith(QLatin1Char('#'))) {
+            inContinuedMacro = trimmed.endsWith(QLatin1Char('\\'));
+            declText.append(QLatin1Char('\n'));
+            continue;
+        }
+        if (trimmed.startsWith(QStringLiteral("extern \"C\""))) {
+            declText.append(QLatin1Char('\n'));
+            continue;
+        }
+        declText.append(ln);
+        declText.append(QLatin1Char('\n'));
+    }
+
+    // Collapse top-level statements separated by ';' (skipping content inside {...})
+    int braceDepth = 0;
+    QString stmt;
+    static const QRegularExpression funcProtoRe(
+        QStringLiteral("^(?:extern\\s+)?(?:static\\s+)?(?:inline\\s+)?(?:const\\s+)?"
+                       "[A-Za-z_][A-Za-z0-9_\\s\\*]*?\\b([A-Za-z_][A-Za-z0-9_]*)\\s*\\(([^()]*)\\)$"));
+    static const QRegularExpression externVarRe(
+        QStringLiteral("^extern\\s+(?:const\\s+|volatile\\s+)?[A-Za-z_][A-Za-z0-9_\\s\\*]*?\\b([A-Za-z_][A-Za-z0-9_]*)(?:\\[[^\\]]*\\])?$"));
+
+    for (int i = 0; i < declText.size(); ++i) {
+        const QChar c = declText.at(i);
+        if (c == QLatin1Char('{')) {
+            if (braceDepth == 0)
+                stmt.clear();
+            ++braceDepth;
+            continue;
+        }
+        if (c == QLatin1Char('}')) {
+            if (braceDepth > 0)
+                --braceDepth;
+            stmt.clear();
+            continue;
+        }
+        if (braceDepth > 0)
+            continue;
+        if (c == QLatin1Char(';')) {
+            const QString s = stmt.simplified();
+            stmt.clear();
+            if (s.isEmpty() || s.startsWith(QStringLiteral("typedef ")) || s.contains(QLatin1Char('=')))
+                continue;
+            const QRegularExpressionMatch fm = funcProtoRe.match(s);
+            if (fm.hasMatch()) {
+                const QString fnName = fm.captured(1);
+                const QString params = fm.captured(2).simplified();
+                const bool noArgs = params.isEmpty() || params == QStringLiteral("void");
+                QString detail = headerFileName;
+                if (!noArgs && params.length() <= 34)
+                    detail = headerFileName + QStringLiteral(" · (") + params + QLatin1Char(')');
+                addItem(fnName, fnName + QStringLiteral("()"), QStringLiteral("F"), detail, noArgs ? 0 : -1);
+                continue;
+            }
+            const QRegularExpressionMatch vm = externVarRe.match(s);
+            if (vm.hasMatch()) {
+                const QString vName = vm.captured(1);
+                addItem(vName, vName, QStringLiteral("V"), headerFileName, 0);
+            }
+        } else {
+            stmt.append(c);
+        }
+    }
+
+    return items;
+}
+
+QString resolveHeaderPathForCompletion(const QString &headerName,
+                                       const QString &currentFilePath,
+                                       const QString &projectRoot)
+{
+    if (headerName.isEmpty())
+        return {};
+
+    if (!currentFilePath.isEmpty()) {
+        const QString sibling = QFileInfo(currentFilePath).dir().filePath(headerName);
+        if (QFileInfo::exists(sibling) && QFileInfo(sibling).isFile())
+            return QFileInfo(sibling).canonicalFilePath();
+    }
+
+    if (!projectRoot.isEmpty()) {
+        QDir root(projectRoot);
+        const QStringList commonDirs = {
+            projectRoot,
+            root.filePath(QStringLiteral("Core/Inc")),
+            root.filePath(QStringLiteral("User/Inc")),
+            root.filePath(QStringLiteral("Inc")),
+            root.filePath(QStringLiteral("Drivers"))
+        };
+        for (const QString &d : commonDirs) {
+            const QString cand = QDir(d).filePath(headerName);
+            if (QFileInfo::exists(cand) && QFileInfo(cand).isFile())
+                return QFileInfo(cand).canonicalFilePath();
+        }
+
+        const QString targetFileName = QFileInfo(headerName).fileName();
+        QDirIterator it(projectRoot, {QStringLiteral("*.h"), QStringLiteral("*.hpp")},
+                        QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString p = it.next();
+            if (p.contains(QStringLiteral("/build/")) || p.contains(QStringLiteral("/.git/")) || p.contains(QStringLiteral("/CMakeFiles/")))
+                continue;
+            if (QFileInfo(p).fileName() == targetFileName) {
+                if (p.endsWith(QLatin1Char('/') + headerName) || targetFileName == headerName)
+                    return QFileInfo(p).canonicalFilePath();
+            }
+        }
+    }
+
+    return {};
+}
+} // namespace
+
 QVariantMap CodeEditorEngine::prefixInfo(const QString &text, int cursorPos) const
 {
+    if (m_language == QStringLiteral("c")) {
+        const IncludeCompletionContext incCtx = detectIncludeContext(text, cursorPos);
+        if (incCtx.active) {
+            QVariantMap res;
+            res[QStringLiteral("start")] = incCtx.start;
+            res[QStringLiteral("end")] = incCtx.end;
+            res[QStringLiteral("prefix")] = incCtx.prefix;
+            res[QStringLiteral("isInclude")] = true;
+            return res;
+        }
+    }
+
     const int clamped = qBound(0, cursorPos, text.length());
     int start = clamped;
     while (start > 0) {
@@ -697,6 +1023,7 @@ QVariantMap CodeEditorEngine::prefixInfo(const QString &text, int cursorPos) con
     res[QStringLiteral("start")] = start;
     res[QStringLiteral("end")] = clamped;
     res[QStringLiteral("prefix")] = text.mid(start, clamped - start);
+    res[QStringLiteral("isInclude")] = false;
     return res;
 }
 
@@ -896,11 +1223,149 @@ QVector<CompletionCandidate> builtinCMakeCompletions()
 }
 } // namespace
 
-QVariantList CodeEditorEngine::completionsFor(const QString &text, int cursorPos, const QString &projectRoot, bool forceTrigger) const
+QVariantList CodeEditorEngine::completionsFor(const QString &text,
+                                              int cursorPos,
+                                              const QString &projectRoot,
+                                              bool forceTrigger,
+                                              const QString &currentFilePath) const
 {
     QVariantList out;
     if (m_language != QStringLiteral("c") && m_language != QStringLiteral("cmake"))
         return out;
+
+    // Special mode: #include "..." or #include <...> header path completion
+    if (m_language == QStringLiteral("c")) {
+        const IncludeCompletionContext incCtx = detectIncludeContext(text, cursorPos);
+        if (incCtx.active) {
+            struct HeaderCandidate {
+                QString label;
+                QString insertText;
+                QString detail;
+                int cursorOffset = 0;
+                int score = 0;
+                int tier = 0; // 0 = user/driver/stdlib, 1 = HAL, 2 = CMSIS
+            };
+            QVector<HeaderCandidate> hdrMatches;
+            QSet<QString> seenKeys;
+
+            const QString query = incCtx.prefix;
+            const QString lowerQuery = query.toLower();
+            const bool hasSlash = query.contains(QLatin1Char('/'));
+            const QString closingSuffix = incCtx.hasClosingDelim ? QString() : QString(incCtx.closeDelim);
+            const int moveAfterClose = incCtx.hasClosingDelim ? 1 : 0;
+
+            auto considerHeader = [&](const QString &displayName,
+                                      const QString &relPath,
+                                      const QString &detail,
+                                      int tier) {
+                const QString candidateText = hasSlash ? relPath : displayName;
+                const QString dedupKey = candidateText + QLatin1Char('|') + detail;
+                if (seenKeys.contains(dedupKey))
+                    return;
+
+                const QString lowerName = displayName.toLower();
+                const QString lowerRel = relPath.toLower();
+                int matchScore = -1;
+                if (lowerQuery.isEmpty()) {
+                    matchScore = 10;
+                } else if (lowerName.startsWith(lowerQuery)) {
+                    matchScore = 0;
+                } else if (lowerRel.startsWith(lowerQuery)) {
+                    matchScore = 1;
+                } else if (lowerName.contains(lowerQuery)) {
+                    matchScore = 2;
+                } else if (lowerRel.contains(lowerQuery)) {
+                    matchScore = 3;
+                } else {
+                    return;
+                }
+
+                seenKeys.insert(dedupKey);
+                HeaderCandidate hc;
+                hc.label = candidateText;
+                hc.insertText = candidateText + closingSuffix;
+                hc.detail = detail;
+                hc.cursorOffset = moveAfterClose;
+                hc.score = matchScore * 10 + tier * 3;
+                hc.tier = tier;
+                hdrMatches.append(hc);
+            };
+
+            // Standard C headers for #include <...>
+            if (incCtx.openDelim == QLatin1Char('<')) {
+                static const QStringList stdHeaders = {
+                    QStringLiteral("stdint.h"), QStringLiteral("stdbool.h"), QStringLiteral("stddef.h"),
+                    QStringLiteral("stdio.h"),  QStringLiteral("stdlib.h"),  QStringLiteral("string.h"),
+                    QStringLiteral("math.h"),   QStringLiteral("ctype.h"),   QStringLiteral("stdarg.h"),
+                    QStringLiteral("limits.h"), QStringLiteral("inttypes.h"), QStringLiteral("errno.h"),
+                    QStringLiteral("assert.h"), QStringLiteral("time.h")
+                };
+                for (const QString &sh : stdHeaders)
+                    considerHeader(sh, sh, QStringLiteral("C 标准库"), 0);
+            }
+
+            if (!projectRoot.isEmpty() && QDir(projectRoot).exists()) {
+                const QDir rootDir(projectRoot);
+                const QString curCanon = currentFilePath.isEmpty() ? QString() : QFileInfo(currentFilePath).canonicalFilePath();
+                QDirIterator it(projectRoot,
+                                {QStringLiteral("*.h"), QStringLiteral("*.hpp")},
+                                QDir::Files | QDir::NoDotAndDotDot,
+                                QDirIterator::Subdirectories);
+                while (it.hasNext()) {
+                    const QString absPath = it.next();
+                    if (absPath.contains(QStringLiteral("/build/"))
+                        || absPath.contains(QStringLiteral("/.git/"))
+                        || absPath.contains(QStringLiteral("/CMakeFiles/"))) {
+                        continue;
+                    }
+                    const QString canon = QFileInfo(absPath).canonicalFilePath();
+                    if (!curCanon.isEmpty() && canon == curCanon)
+                        continue;
+
+                    const QString rel = rootDir.relativeFilePath(absPath);
+                    const QFileInfo fi(absPath);
+                    const QString fileName = fi.fileName();
+                    const QString parentRel = QFileInfo(rel).path();
+                    const QString displayDir = (parentRel == QStringLiteral(".")) ? QStringLiteral("项目根目录") : parentRel;
+
+                    int tier = 0;
+                    if (rel.startsWith(QStringLiteral("Drivers/CMSIS/"), Qt::CaseInsensitive))
+                        tier = 2;
+                    else if (isOfficialStDriverPath(rel))
+                        tier = 1;
+
+                    // When user types a subpath like "DHT11/d", also offer relative-to-Drivers form
+                    QString relForSlash = rel;
+                    if (hasSlash && rel.startsWith(QStringLiteral("Drivers/"), Qt::CaseInsensitive)
+                        && !lowerQuery.startsWith(QStringLiteral("drivers/"))) {
+                        relForSlash = rel.mid(8);
+                    }
+                    considerHeader(fileName, relForSlash, displayDir, tier);
+                }
+            }
+
+            std::sort(hdrMatches.begin(), hdrMatches.end(), [](const HeaderCandidate &a, const HeaderCandidate &b) {
+                if (a.score != b.score)
+                    return a.score < b.score;
+                if (a.label.length() != b.label.length())
+                    return a.label.length() < b.label.length();
+                return QString::compare(a.label, b.label, Qt::CaseInsensitive) < 0;
+            });
+
+            const int limit = qMin(hdrMatches.size(), 20);
+            for (int i = 0; i < limit; ++i) {
+                const HeaderCandidate &hc = hdrMatches.at(i);
+                QVariantMap m;
+                m[QStringLiteral("label")] = hc.label;
+                m[QStringLiteral("insertText")] = hc.insertText;
+                m[QStringLiteral("kind")] = QStringLiteral("H");
+                m[QStringLiteral("detail")] = hc.detail;
+                m[QStringLiteral("cursorOffset")] = hc.cursorOffset;
+                out.append(m);
+            }
+            return out;
+        }
+    }
 
     const QVariantMap pInfo = prefixInfo(text, cursorPos);
     const QString prefix = pInfo.value(QStringLiteral("prefix")).toString();
@@ -934,47 +1399,122 @@ QVariantList CodeEditorEngine::completionsFor(const QString &text, int cursorPos
         }
     }
 
-    // For C files, lightly scan small user header files in the project (User/Inc, Drivers/*/Inc, etc.)
-    if (m_language == QStringLiteral("c") && !projectRoot.isEmpty() && !prefix.isEmpty() && !prefix.startsWith(QLatin1Char('#'))) {
-        static const QRegularExpression funcDeclRe(QStringLiteral("\\b([A-Za-z_][A-Za-z0-9_]{2,})\\s*\\([^;{}]*\\)\\s*;"));
-        static const QRegularExpression defineRe(QStringLiteral("^\\s*#\\s*define\\s+([A-Za-z_][A-Za-z0-9_]{2,})"), QRegularExpression::MultilineOption);
+    // For C files: scan #include'd headers (including unsaved buffers) + all user & custom driver headers across the project
+    if (m_language == QStringLiteral("c") && !projectRoot.isEmpty() && !prefix.startsWith(QLatin1Char('#'))) {
+        QStringList orderedHeaders;
+        QSet<QString> headerSet;
 
-        QDir rootDir(projectRoot);
-        const QStringList scanDirs = {
-            rootDir.filePath(QStringLiteral("User")),
-            rootDir.filePath(QStringLiteral("Core")),
-            rootDir.filePath(QStringLiteral("Inc")),
-            rootDir.filePath(QStringLiteral("Drivers/LED"))
+        auto enqueueHeader = [&](const QString &absPath) {
+            if (absPath.isEmpty())
+                return;
+            const QString canon = QFileInfo(absPath).canonicalFilePath();
+            const QString key = canon.isEmpty() ? QDir::cleanPath(absPath) : canon;
+            if (!headerSet.contains(key)) {
+                headerSet.insert(key);
+                orderedHeaders.append(key);
+            }
         };
-        int scannedFiles = 0;
-        for (const QString &dirPath : scanDirs) {
-            if (!QDir(dirPath).exists())
-                continue;
-            QDirIterator dit(dirPath, {QStringLiteral("*.h")}, QDir::Files, QDirIterator::Subdirectories);
-            while (dit.hasNext() && scannedFiles < 24) {
-                const QString hPath = dit.next();
-                QFile hf(hPath);
-                if (hf.size() > 128 * 1024 || !hf.open(QIODevice::ReadOnly))
-                    continue;
-                ++scannedFiles;
-                const QString hContent = QString::fromUtf8(hf.readAll());
-                const QString hName = QFileInfo(hPath).fileName();
 
-                QRegularExpressionMatchIterator fit = funcDeclRe.globalMatch(hContent);
-                while (fit.hasNext()) {
-                    const QString fn = fit.next().captured(1);
-                    if (!seen.contains(fn)) {
-                        seen.insert(fn);
-                        pool.append({fn, fn + QStringLiteral("()"), QStringLiteral("F"), hName, -1});
-                    }
+        // 1) Directly #include "..." / <...> headers in current file (+ 1 level of nested local includes)
+        static const QRegularExpression includeLineRe(
+            QStringLiteral("^[ \\t]*#[ \\t]*include[ \\t]*[\"<]([^\">\\r\\n]+)[\">]"),
+            QRegularExpression::MultilineOption);
+        QStringList firstLevelHeaders;
+        QRegularExpressionMatchIterator incIt = includeLineRe.globalMatch(text);
+        while (incIt.hasNext()) {
+            const QString incName = incIt.next().captured(1).trimmed();
+            const QString resolved = resolveHeaderPathForCompletion(incName, currentFilePath, projectRoot);
+            if (!resolved.isEmpty()) {
+                enqueueHeader(resolved);
+                firstLevelHeaders.append(resolved);
+            }
+        }
+        for (const QString &hPath : firstLevelHeaders) {
+            QString hText;
+            auto openIt = m_openBuffers.constFind(hPath);
+            if (openIt != m_openBuffers.constEnd()) {
+                hText = openIt.value();
+            } else {
+                QFile hf(hPath);
+                if (hf.size() <= 256 * 1024 && hf.open(QIODevice::ReadOnly))
+                    hText = QString::fromUtf8(hf.readAll());
+            }
+            if (hText.isEmpty())
+                continue;
+            QRegularExpressionMatchIterator subIt = includeLineRe.globalMatch(hText);
+            while (subIt.hasNext()) {
+                const QString subName = subIt.next().captured(1).trimmed();
+                const QString subResolved = resolveHeaderPathForCompletion(subName, hPath, projectRoot);
+                if (!subResolved.isEmpty())
+                    enqueueHeader(subResolved);
+            }
+        }
+
+        // 2) All project user & custom driver headers (including all Drivers/<CustomDriver> folders)
+        if (QDir(projectRoot).exists()) {
+            const QDir rootDir(projectRoot);
+            QDirIterator dit(projectRoot,
+                             {QStringLiteral("*.h"), QStringLiteral("*.hpp")},
+                             QDir::Files | QDir::NoDotAndDotDot,
+                             QDirIterator::Subdirectories);
+            int userHeaderCount = 0;
+            while (dit.hasNext() && userHeaderCount < 120) {
+                const QString hPath = dit.next();
+                if (hPath.contains(QStringLiteral("/build/"))
+                    || hPath.contains(QStringLiteral("/.git/"))
+                    || hPath.contains(QStringLiteral("/CMakeFiles/"))) {
+                    continue;
                 }
-                QRegularExpressionMatchIterator mit = defineRe.globalMatch(hContent);
-                while (mit.hasNext()) {
-                    const QString mac = mit.next().captured(1);
-                    if (!seen.contains(mac)) {
-                        seen.insert(mac);
-                        pool.append({mac, mac, QStringLiteral("M"), hName, 0});
-                    }
+                const QString rel = rootDir.relativeFilePath(hPath);
+                if (isOfficialStDriverPath(rel))
+                    continue;
+                enqueueHeader(hPath);
+                ++userHeaderCount;
+            }
+        }
+
+        // Parse (or load from mtime cache / unsaved open buffer) and merge symbols
+        for (const QString &hPath : orderedHeaders) {
+            const QString hName = QFileInfo(hPath).fileName();
+            QVariantList symbols;
+
+            auto openIt = m_openBuffers.constFind(hPath);
+            if (openIt != m_openBuffers.constEnd()) {
+                symbols = extractHeaderSymbols(openIt.value(), hName);
+            } else {
+                const QFileInfo fi(hPath);
+                if (!fi.exists() || fi.size() > 256 * 1024)
+                    continue;
+                const qint64 mtime = fi.lastModified().toMSecsSinceEpoch();
+                const qint64 sz = fi.size();
+                auto cacheIt = m_headerSymbolCache.constFind(hPath);
+                if (cacheIt != m_headerSymbolCache.constEnd()
+                    && cacheIt->mtimeMs == mtime
+                    && cacheIt->fileSize == sz) {
+                    symbols = cacheIt->symbols;
+                } else {
+                    QFile hf(hPath);
+                    if (!hf.open(QIODevice::ReadOnly))
+                        continue;
+                    symbols = extractHeaderSymbols(QString::fromUtf8(hf.readAll()), hName);
+                    if (m_headerSymbolCache.size() > 256)
+                        m_headerSymbolCache.clear();
+                    m_headerSymbolCache.insert(hPath, {mtime, sz, symbols});
+                }
+            }
+
+            for (const QVariant &v : symbols) {
+                const QVariantMap sm = v.toMap();
+                const QString label = sm.value(QStringLiteral("label")).toString();
+                if (!seen.contains(label)) {
+                    seen.insert(label);
+                    pool.append({
+                        label,
+                        sm.value(QStringLiteral("insertText")).toString(),
+                        sm.value(QStringLiteral("kind")).toString(),
+                        sm.value(QStringLiteral("detail")).toString(),
+                        sm.value(QStringLiteral("cursorOffset")).toInt()
+                    });
                 }
             }
         }
@@ -1393,5 +1933,573 @@ QVariantMap CodeEditorEngine::resolveSymbolAt(const QString &text,
 
     res[QStringLiteral("symbol")] = symbol;
     res[QStringLiteral("error")] = QStringLiteral("未在项目中找到 \"%1\" 的定义或声明").arg(symbol);
+    return res;
+}
+
+// =============================================================================
+// Function Parameter Signature Help (e.g. HAL_GPIO_WritePin(GPIOx, Pin, State))
+// =============================================================================
+namespace {
+
+struct CallContext {
+    bool found = false;
+    QString funcName;
+    int openParenPos = -1;
+    int activeParam = 0;
+};
+
+CallContext findEnclosingCall(const QString &text, int cursorPos)
+{
+    CallContext ctx;
+    if (text.isEmpty() || cursorPos <= 0 || cursorPos > text.length())
+        return ctx;
+
+    const int scanFloor = qMax(0, cursorPos - 2500);
+    int parenDepth = 0;
+    int bracketDepth = 0;
+    int braceDepth = 0;
+    int commaCount = 0;
+
+    // Walk backward from cursorPos - 1, skipping string/char literals & comments
+    int i = cursorPos - 1;
+    while (i >= scanFloor) {
+        const QChar ch = text.at(i);
+
+        // Skip single-line comment if we happen to start inside one? (Rarely needed when scanning backwards across lines)
+        // Skip string/char literals backwards
+        if (ch == QLatin1Char('"') || ch == QLatin1Char('\'')) {
+            const QChar quote = ch;
+            --i;
+            while (i >= scanFloor) {
+                if (text.at(i) == quote) {
+                    int bs = 0;
+                    int k = i - 1;
+                    while (k >= scanFloor && text.at(k) == QLatin1Char('\\')) {
+                        ++bs;
+                        --k;
+                    }
+                    if ((bs % 2) == 0)
+                        break;
+                }
+                --i;
+            }
+            --i;
+            continue;
+        }
+
+        // Skip block comments backwards: /* ... */
+        if (ch == QLatin1Char('/') && i > scanFloor && text.at(i - 1) == QLatin1Char('*')) {
+            i -= 2;
+            while (i > scanFloor) {
+                if (text.at(i) == QLatin1Char('*') && text.at(i - 1) == QLatin1Char('/')) {
+                    i -= 2;
+                    break;
+                }
+                --i;
+            }
+            continue;
+        }
+
+        if (ch == QLatin1Char(')')) {
+            ++parenDepth;
+        } else if (ch == QLatin1Char('(')) {
+            if (parenDepth > 0) {
+                --parenDepth;
+            } else {
+                // Found enclosing '('! Extract identifier before '('
+                int nameEnd = i;
+                while (nameEnd > scanFloor && text.at(nameEnd - 1).isSpace())
+                    --nameEnd;
+                int nameStart = nameEnd;
+                while (nameStart > scanFloor) {
+                    const QChar nc = text.at(nameStart - 1);
+                    if (nc.isLetterOrNumber() || nc == QLatin1Char('_'))
+                        --nameStart;
+                    else
+                        break;
+                }
+                const QString name = text.mid(nameStart, nameEnd - nameStart);
+                static const QSet<QString> kNonCallKeywords = {
+                    QStringLiteral("if"), QStringLiteral("else"), QStringLiteral("for"),
+                    QStringLiteral("while"), QStringLiteral("switch"), QStringLiteral("return"),
+                    QStringLiteral("sizeof"), QStringLiteral("typeof"), QStringLiteral("defined"),
+                    QStringLiteral("__attribute__"), QStringLiteral("alignof"), QStringLiteral("_Static_assert")
+                };
+                if (!name.isEmpty() && !name.at(0).isDigit() && !kNonCallKeywords.contains(name)) {
+                    ctx.found = true;
+                    ctx.funcName = name;
+                    ctx.openParenPos = i;
+                    ctx.activeParam = commaCount;
+                    return ctx;
+                }
+                // Grouping paren like "(a + b)" -> keep scanning outward in case it's inside foo((a + b), |)
+                commaCount = 0;
+            }
+        } else if (ch == QLatin1Char(']')) {
+            ++bracketDepth;
+        } else if (ch == QLatin1Char('[')) {
+            if (bracketDepth > 0)
+                --bracketDepth;
+        } else if (ch == QLatin1Char('}')) {
+            ++braceDepth;
+        } else if (ch == QLatin1Char('{')) {
+            if (braceDepth > 0)
+                --braceDepth;
+            else
+                return ctx; // Hit enclosing block start
+        } else if (ch == QLatin1Char(';')) {
+            if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0)
+                return ctx; // Hit previous statement terminator
+        } else if (ch == QLatin1Char(',')) {
+            if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0)
+                ++commaCount;
+        }
+
+        --i;
+    }
+    return ctx;
+}
+
+QStringList splitParameterList(const QString &rawParams)
+{
+    QString cleaned = rawParams;
+    // Strip /* ... */ and // ... comments inside parameter list
+    static const QRegularExpression blockCommentRe(QStringLiteral("/\\*.*?\\*/"), QRegularExpression::DotMatchesEverythingOption);
+    static const QRegularExpression lineCommentRe(QStringLiteral("//[^\\n]*"));
+    cleaned.remove(blockCommentRe);
+    cleaned.remove(lineCommentRe);
+    cleaned.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+    cleaned = cleaned.trimmed();
+
+    if (cleaned.isEmpty())
+        return {};
+    if (cleaned == QStringLiteral("void"))
+        return {QStringLiteral("void")};
+
+    QStringList params;
+    QString cur;
+    int depth = 0;
+    for (int i = 0; i < cleaned.size(); ++i) {
+        const QChar c = cleaned.at(i);
+        if (c == QLatin1Char('(') || c == QLatin1Char('[') || c == QLatin1Char('<')) {
+            ++depth;
+            cur.append(c);
+        } else if (c == QLatin1Char(')') || c == QLatin1Char(']') || c == QLatin1Char('>')) {
+            if (depth > 0)
+                --depth;
+            cur.append(c);
+        } else if (c == QLatin1Char(',') && depth == 0) {
+            const QString t = cur.trimmed();
+            if (!t.isEmpty())
+                params.append(t);
+            cur.clear();
+        } else {
+            cur.append(c);
+        }
+    }
+    const QString tail = cur.trimmed();
+    if (!tail.isEmpty())
+        params.append(tail);
+    return params;
+}
+
+QString extractBriefCommentAbove(const QStringList &lines, int declLineIndex)
+{
+    const int floor = qMax(0, declLineIndex - 16);
+    static const QRegularExpression briefRe(QStringLiteral("@brief\\s+(.+)$"));
+    for (int k = declLineIndex - 1; k >= floor; --k) {
+        const QString l = lines.at(k).trimmed();
+        if (l.isEmpty())
+            continue;
+        if (l.endsWith(QLatin1Char(';')) || l.endsWith(QLatin1Char('}')))
+            break;
+        const QRegularExpressionMatch m = briefRe.match(l);
+        if (m.hasMatch()) {
+            QString b = m.captured(1).trimmed();
+            if (b.endsWith(QStringLiteral("*/")))
+                b.chop(2);
+            return b.trimmed();
+        }
+    }
+    return {};
+}
+
+struct SignatureHit {
+    bool found = false;
+    int priority = 999; // 1 = header prototype, 2 = definition, 3 = macro
+    QString returnType;
+    QStringList parameters;
+    QString brief;
+    QString filePath;
+    int line = 0;
+    bool isMacro = false;
+};
+
+void scanTextForSignature(const QString &filePath,
+                          const QString &content,
+                          const QString &funcName,
+                          bool isHeader,
+                          bool isCurrentFile,
+                          int cursorLine,
+                          SignatureHit &best)
+{
+    const QString esc = QRegularExpression::escape(funcName);
+    const QRegularExpression macroRe(QStringLiteral("^\\s*#\\s*define\\s+") + esc + QStringLiteral("\\s*\\(([^\\)]*)\\)"));
+    const QRegularExpression callDeclRe(QStringLiteral("\\b") + esc + QStringLiteral("\\s*\\("));
+    static const QRegularExpression controlRe(QStringLiteral("^\\s*(?:if|else|for|while|switch|return|case|goto)\\b"));
+
+    const QStringList lines = content.split(QLatin1Char('\n'));
+    const int n = lines.size();
+    bool inBlockComment = false;
+
+    for (int i = 0; i < n; ++i) {
+        const QString &rawLine = lines.at(i);
+        const QString trimmed = rawLine.trimmed();
+
+        if (inBlockComment) {
+            if (trimmed.contains(QStringLiteral("*/")))
+                inBlockComment = false;
+            continue;
+        }
+        if (trimmed.startsWith(QStringLiteral("/*"))) {
+            if (!trimmed.contains(QStringLiteral("*/")))
+                inBlockComment = true;
+            continue;
+        }
+        if (trimmed.isEmpty() || trimmed.startsWith(QStringLiteral("//")))
+            continue;
+
+        if (!rawLine.contains(funcName))
+            continue;
+
+        const int lineNo = i + 1;
+
+        // 1) Function-like macro: #define FOO(a, b) ...
+        const QRegularExpressionMatch mm = macroRe.match(rawLine);
+        if (mm.hasMatch()) {
+            if (isCurrentFile && lineNo == cursorLine)
+                continue;
+            const int prio = 3;
+            if (prio < best.priority) {
+                best.found = true;
+                best.priority = prio;
+                best.returnType = QStringLiteral("#define");
+                best.parameters = splitParameterList(mm.captured(1));
+                best.brief = extractBriefCommentAbove(lines, i);
+                best.filePath = filePath;
+                best.line = lineNo;
+                best.isMacro = true;
+            }
+            continue;
+        }
+
+        if (trimmed.startsWith(QLatin1Char('#')))
+            continue;
+        if (controlRe.match(trimmed).hasMatch())
+            continue;
+
+        const QRegularExpressionMatch cm = callDeclRe.match(rawLine);
+        if (!cm.hasMatch())
+            continue;
+
+        const int namePosInLine = cm.capturedStart();
+        const QString beforeName = rawLine.left(namePosInLine).trimmed();
+        // Function declarations/definitions MUST have a return type (non-empty) and cannot have '=' / '(' / ',' / '->' / '.' before the name
+        if (beforeName.isEmpty()
+            || beforeName.contains(QLatin1Char('='))
+            || beforeName.contains(QLatin1Char('('))
+            || beforeName.contains(QLatin1Char(','))
+            || beforeName.endsWith(QStringLiteral("->"))
+            || beforeName.endsWith(QLatin1Char('.'))) {
+            continue;
+        }
+
+        // Gather multi-line signature up to matching ')' plus following token (';' or '{')
+        QString combined = rawLine.mid(namePosInLine);
+        int j = i;
+        while (j + 1 < n && j < i + 10) {
+            const int openIdx = combined.indexOf(QLatin1Char('('));
+            if (openIdx >= 0) {
+                int depth = 0;
+                int closeIdx = -1;
+                for (int k = openIdx; k < combined.size(); ++k) {
+                    if (combined.at(k) == QLatin1Char('('))
+                        ++depth;
+                    else if (combined.at(k) == QLatin1Char(')')) {
+                        --depth;
+                        if (depth == 0) {
+                            closeIdx = k;
+                            break;
+                        }
+                    }
+                }
+                if (closeIdx >= 0) {
+                    const QString afterParen = combined.mid(closeIdx + 1).trimmed();
+                    if (!afterParen.isEmpty())
+                        break;
+                }
+            }
+            ++j;
+            combined.append(QLatin1Char('\n'));
+            combined.append(lines.at(j));
+        }
+
+        const int openIdx = combined.indexOf(QLatin1Char('('));
+        if (openIdx < 0)
+            continue;
+        int depth = 0;
+        int closeIdx = -1;
+        for (int k = openIdx; k < combined.size(); ++k) {
+            if (combined.at(k) == QLatin1Char('('))
+                ++depth;
+            else if (combined.at(k) == QLatin1Char(')')) {
+                --depth;
+                if (depth == 0) {
+                    closeIdx = k;
+                    break;
+                }
+            }
+        }
+        if (closeIdx < 0)
+            continue;
+
+        const QString afterParen = combined.mid(closeIdx + 1).trimmed();
+        const bool isDecl = afterParen.startsWith(QLatin1Char(';'))
+                            || afterParen.startsWith(QStringLiteral("__attribute__"));
+        const bool isDef = afterParen.startsWith(QLatin1Char('{'));
+        if (!isDecl && !isDef)
+            continue;
+
+        // Avoid showing signature help on the exact declaration line being authored
+        if (isCurrentFile && cursorLine >= lineNo && cursorLine <= j + 1)
+            continue;
+
+        QString retType = beforeName;
+        retType.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+        const QString rawParams = combined.mid(openIdx + 1, closeIdx - openIdx - 1);
+        const QStringList params = splitParameterList(rawParams);
+
+        const int prio = isHeader ? 1 : 2;
+        if (prio < best.priority) {
+            best.found = true;
+            best.priority = prio;
+            best.returnType = retType;
+            best.parameters = params;
+            best.brief = extractBriefCommentAbove(lines, i);
+            best.filePath = filePath;
+            best.line = lineNo;
+            best.isMacro = false;
+            if (prio == 1)
+                return;
+        }
+    }
+}
+
+QVariantMap builtinStdlibSignature(const QString &name)
+{
+    struct StdSig {
+        const char *name;
+        const char *ret;
+        const char *params;
+        const char *brief;
+    };
+    static const StdSig kStdSigs[] = {
+        {"printf",   "int",     "const char *format, ...",                                        "格式化输出到标准输出"},
+        {"snprintf", "int",     "char *str, size_t size, const char *format, ...",                "按最大长度安全格式化字符串"},
+        {"sprintf",  "int",     "char *str, const char *format, ...",                             "格式化写入字符串缓冲区"},
+        {"sscanf",   "int",     "const char *str, const char *format, ...",                       "从字符串按格式解析数据"},
+        {"memcpy",   "void *",  "void *dest, const void *src, size_t n",                          "复制指定字节数的内存区域"},
+        {"memmove",  "void *",  "void *dest, const void *src, size_t n",                          "安全复制可重叠的内存区域"},
+        {"memset",   "void *",  "void *s, int c, size_t n",                                       "用指定字节值填充内存区域"},
+        {"memcmp",   "int",     "const void *s1, const void *s2, size_t n",                       "比较两段内存区域内容"},
+        {"strlen",   "size_t",  "const char *s",                                                  "计算以空字符结尾的字符串长度"},
+        {"strcpy",   "char *",  "char *dest, const char *src",                                    "复制字符串"},
+        {"strncpy",  "char *",  "char *dest, const char *src, size_t n",                          "最多复制 n 个字符到目标字符串"},
+        {"strcat",   "char *",  "char *dest, const char *src",                                    "拼接字符串"},
+        {"strncat",  "char *",  "char *dest, const char *src, size_t n",                          "最多拼接 n 个字符"},
+        {"strcmp",   "int",     "const char *s1, const char *s2",                                 "比较两个字符串"},
+        {"strncmp",  "int",     "const char *s1, const char *s2, size_t n",                       "比较两个字符串的前 n 个字符"},
+        {"strchr",   "char *",  "const char *s, int c",                                           "查找字符在字符串中首次出现的位置"},
+        {"strstr",   "char *",  "const char *haystack, const char *needle",                       "查找子串首次出现的位置"},
+        {"malloc",   "void *",  "size_t size",                                                    "分配指定字节数的堆内存"},
+        {"calloc",   "void *",  "size_t nmemb, size_t size",                                      "分配并清零数组堆内存"},
+        {"realloc",  "void *",  "void *ptr, size_t size",                                         "调整已分配堆内存大小"},
+        {"free",     "void",    "void *ptr",                                                      "释放堆内存"},
+        {"atoi",     "int",     "const char *nptr",                                               "将字符串转换为整数"},
+        {"strtol",   "long",    "const char *nptr, char **endptr, int base",                      "按进制将字符串转换为长整型"},
+        {"strtoul",  "unsigned long", "const char *nptr, char **endptr, int base",                "按进制将字符串转换为无符号长整型"}
+    };
+
+    for (const StdSig &s : kStdSigs) {
+        if (name == QLatin1String(s.name)) {
+            QVariantMap m;
+            m[QStringLiteral("found")] = true;
+            m[QStringLiteral("name")] = name;
+            m[QStringLiteral("returnType")] = QString::fromLatin1(s.ret);
+            m[QStringLiteral("parameters")] = splitParameterList(QString::fromLatin1(s.params));
+            m[QStringLiteral("brief")] = QString::fromUtf8(s.brief);
+            m[QStringLiteral("sourceLocation")] = QStringLiteral("C 标准库");
+            m[QStringLiteral("isMacro")] = false;
+            return m;
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+QVariantMap CodeEditorEngine::signatureHelpAt(const QString &text,
+                                              int cursorPos,
+                                              const QString &currentFilePath,
+                                              const QString &projectRoot) const
+{
+    QVariantMap res;
+    res[QStringLiteral("found")] = false;
+
+    if (m_language != QStringLiteral("c") || text.isEmpty() || cursorPos <= 0 || cursorPos > text.length())
+        return res;
+
+    const CallContext ctx = findEnclosingCall(text, cursorPos);
+    if (!ctx.found || ctx.funcName.isEmpty())
+        return res;
+
+    const QVariantMap lc = lineColumnAt(text, cursorPos);
+    const int curLine = lc.value(QStringLiteral("line")).toInt();
+    const QString curCanon = currentFilePath.isEmpty() ? QString() : QFileInfo(currentFilePath).canonicalFilePath();
+    const bool curIsHeader = curCanon.endsWith(QStringLiteral(".h"), Qt::CaseInsensitive)
+                             || curCanon.endsWith(QStringLiteral(".hpp"), Qt::CaseInsensitive);
+
+    // 1) Always scan current file live so local functions reflect unsaved edits immediately
+    SignatureHit localHit;
+    scanTextForSignature(curCanon, text, ctx.funcName, curIsHeader, true, curLine, localHit);
+    if (localHit.found) {
+        res[QStringLiteral("found")] = true;
+        res[QStringLiteral("name")] = ctx.funcName;
+        res[QStringLiteral("returnType")] = localHit.returnType;
+        res[QStringLiteral("parameters")] = localHit.parameters;
+        res[QStringLiteral("activeParameter")] = ctx.activeParam;
+        res[QStringLiteral("openParenPos")] = ctx.openParenPos;
+        res[QStringLiteral("brief")] = localHit.brief;
+        res[QStringLiteral("sourceLocation")] = QFileInfo(currentFilePath).fileName() + QLatin1Char(':') + QString::number(localHit.line);
+        res[QStringLiteral("isMacro")] = localHit.isMacro;
+        return res;
+    }
+
+    // 2) Check per-project signature cache
+    if (m_sigCacheRoot != projectRoot) {
+        m_sigCacheRoot = projectRoot;
+        m_sigCache.clear();
+    }
+    auto cacheIt = m_sigCache.constFind(ctx.funcName);
+    if (cacheIt != m_sigCache.constEnd()) {
+        QVariantMap cached = cacheIt.value();
+        if (!cached.value(QStringLiteral("found")).toBool())
+            return res;
+        cached[QStringLiteral("activeParameter")] = ctx.activeParam;
+        cached[QStringLiteral("openParenPos")] = ctx.openParenPos;
+        return cached;
+    }
+
+    // 3) Scan project files (headers first for clean prototypes, User/Core before Drivers)
+    SignatureHit projHit;
+    if (!projectRoot.isEmpty() && QDir(projectRoot).exists()) {
+        QStringList userFiles;
+        QStringList driverFiles;
+
+        QDirIterator it(projectRoot,
+                        {QStringLiteral("*.h"), QStringLiteral("*.hpp"), QStringLiteral("*.c"), QStringLiteral("*.cpp")},
+                        QDir::Files | QDir::NoDotAndDotDot,
+                        QDirIterator::Subdirectories);
+
+        while (it.hasNext()) {
+            const QString p = it.next();
+            if (p.contains(QStringLiteral("/build/")) || p.contains(QStringLiteral("/.git/")))
+                continue;
+            const QString canon = QFileInfo(p).canonicalFilePath();
+            if (canon == curCanon)
+                continue;
+            if (p.contains(QStringLiteral("/Drivers/")))
+                driverFiles.append(canon);
+            else
+                userFiles.append(canon);
+        }
+
+        auto sortHeadersFirst = [](QStringList &list) {
+            std::sort(list.begin(), list.end(), [](const QString &a, const QString &b) {
+                const bool aIsH = a.endsWith(QStringLiteral(".h"), Qt::CaseInsensitive)
+                                  || a.endsWith(QStringLiteral(".hpp"), Qt::CaseInsensitive);
+                const bool bIsH = b.endsWith(QStringLiteral(".h"), Qt::CaseInsensitive)
+                                  || b.endsWith(QStringLiteral(".hpp"), Qt::CaseInsensitive);
+                if (aIsH != bIsH)
+                    return aIsH > bIsH;
+                return a < b;
+            });
+        };
+        sortHeadersFirst(userFiles);
+        sortHeadersFirst(driverFiles);
+
+        const QByteArray symBytes = ctx.funcName.toUtf8();
+        auto scanBucket = [&](const QStringList &files) {
+            for (const QString &fp : files) {
+                QString content;
+                auto openIt = m_openBuffers.constFind(fp);
+                if (openIt != m_openBuffers.constEnd()) {
+                    if (!openIt.value().contains(ctx.funcName))
+                        continue;
+                    content = openIt.value();
+                } else {
+                    QFile f(fp);
+                    if (f.size() > 2 * 1024 * 1024 || !f.open(QIODevice::ReadOnly))
+                        continue;
+                    const QByteArray raw = f.readAll();
+                    f.close();
+                    if (!raw.contains(symBytes))
+                        continue;
+                    content = QString::fromUtf8(raw);
+                }
+
+                const bool isH = fp.endsWith(QStringLiteral(".h"), Qt::CaseInsensitive)
+                                 || fp.endsWith(QStringLiteral(".hpp"), Qt::CaseInsensitive);
+                scanTextForSignature(fp, content, ctx.funcName, isH, false, -1, projHit);
+                if (projHit.priority == 1)
+                    return;
+            }
+        };
+
+        scanBucket(userFiles);
+        if (projHit.priority > 1)
+            scanBucket(driverFiles);
+    }
+
+    if (projHit.found) {
+        QVariantMap cached;
+        cached[QStringLiteral("found")] = true;
+        cached[QStringLiteral("name")] = ctx.funcName;
+        cached[QStringLiteral("returnType")] = projHit.returnType;
+        cached[QStringLiteral("parameters")] = projHit.parameters;
+        cached[QStringLiteral("brief")] = projHit.brief;
+        cached[QStringLiteral("sourceLocation")] = QFileInfo(projHit.filePath).fileName() + QLatin1Char(':') + QString::number(projHit.line);
+        cached[QStringLiteral("isMacro")] = projHit.isMacro;
+        if (m_sigCache.size() > 256)
+            m_sigCache.clear();
+        m_sigCache.insert(ctx.funcName, cached);
+
+        cached[QStringLiteral("activeParameter")] = ctx.activeParam;
+        cached[QStringLiteral("openParenPos")] = ctx.openParenPos;
+        return cached;
+    }
+
+    // 4) Fallback to common C standard library functions
+    QVariantMap stdHit = builtinStdlibSignature(ctx.funcName);
+    if (!stdHit.isEmpty()) {
+        stdHit[QStringLiteral("activeParameter")] = ctx.activeParam;
+        stdHit[QStringLiteral("openParenPos")] = ctx.openParenPos;
+        return stdHit;
+    }
+
+    // Cache negative project lookup so moving cursor inside unknown macro/call doesn't re-scan disk
+    if (m_sigCache.size() > 256)
+        m_sigCache.clear();
+    m_sigCache.insert(ctx.funcName, res);
     return res;
 }

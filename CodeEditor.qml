@@ -37,6 +37,10 @@ Item {
     property string _lastKnownText: ""
     property int _loadSeq: 0
     property int _pendingJumpLine: -1
+    property bool _hasPendingViewState: false
+    property real _pendingScrollX: 0
+    property real _pendingScrollY: 0
+    property int _pendingCursorPos: 0
     property bool _needsVisualRefresh: false
     property int caretActivityTick: 0
     property bool linkModifierDown: false
@@ -47,6 +51,9 @@ Item {
     property var completionItems: []
     property int completionIndex: 0
     property bool completionOpen: false
+    property var signatureInfo: ({ found: false, name: "", returnType: "", parameters: [], activeParameter: 0, openParenPos: -1, brief: "", sourceLocation: "", isMacro: false })
+    property bool signatureOpen: false
+    property int _sigDismissedOpenPos: -1
     property var hoveredDiagnostics: []
     property rect hoverDiagRect: Qt.rect(0, 0, 0, 0)
 
@@ -119,6 +126,27 @@ Item {
         })
     }
 
+    function currentViewState() {
+        if (filePath.length === 0)
+            return ({ valid: false, path: "", scrollX: 0, scrollY: 0, cursorPos: 0 })
+        if (_hasPendingViewState) {
+            return ({
+                valid: true,
+                path: filePath,
+                scrollX: _pendingScrollX,
+                scrollY: _pendingScrollY,
+                cursorPos: _pendingCursorPos
+            })
+        }
+        return ({
+            valid: true,
+            path: filePath,
+            scrollX: Math.max(0, flick.contentX),
+            scrollY: Math.max(0, flick.contentY),
+            cursorPos: Math.max(0, codeArea.cursorPosition)
+        })
+    }
+
     function flushVisualRefresh(seq) {
         if (seq !== _loadSeq || filePath.length === 0)
             return
@@ -136,28 +164,47 @@ Item {
         if (_pendingJumpLine > 0) {
             let lineToJump = _pendingJumpLine
             _pendingJumpLine = -1
+            _hasPendingViewState = false
             let offset = lineStartOffset(lineToJump)
             codeArea.cursorPosition = offset
             let r = codeArea.positionToRectangle(offset)
             let maxY = Math.max(0, flick.contentHeight - flick.height)
             flick.contentY = Math.max(0, Math.min(maxY, r.y - flick.height * 0.35))
             flick.contentX = 0
+        } else if (_hasPendingViewState) {
+            let targetCursor = Math.max(0, Math.min(codeArea.text.length, _pendingCursorPos))
+            let targetX = _pendingScrollX
+            let targetY = _pendingScrollY
+            _hasPendingViewState = false
+            codeArea.cursorPosition = targetCursor
+            let maxX = Math.max(0, flick.contentWidth - flick.width)
+            let maxY = Math.max(0, flick.contentHeight - flick.height)
+            flick.contentX = Math.max(0, Math.min(maxX, targetX))
+            flick.contentY = Math.max(0, Math.min(maxY, targetY))
         } else {
             flick.contentX = 0
             flick.contentY = 0
         }
         _loading = prevLoading
-        refreshCursorState()
+        refreshCursorState(false)
         codeArea.forceActiveFocus()
     }
 
-    function loadDocument(path, name, content) {
+    function loadDocument(path, name, content, viewState) {
         _loading = true
         _loadSeq += 1
         let seq = _loadSeq
         _pendingJumpLine = -1
         _needsVisualRefresh = true
         completionOpen = false
+        signatureOpen = false
+        _sigDismissedOpenPos = -1
+
+        let hasSaved = Boolean(viewState && viewState.hasViewState)
+        _hasPendingViewState = hasSaved
+        _pendingScrollX = hasSaved ? Math.max(0, Number(viewState.scrollX) || 0) : 0
+        _pendingScrollY = hasSaved ? Math.max(0, Number(viewState.scrollY) || 0) : 0
+        _pendingCursorPos = hasSaved ? Math.max(0, Number(viewState.cursorPos) || 0) : 0
 
         flick.cancelFlick()
         flick.contentX = 0
@@ -169,12 +216,20 @@ Item {
 
         _lastKnownText = content
         codeArea.text = content
-        codeArea.cursorPosition = 0
-        flick.contentX = 0
-        flick.contentY = 0
+        let targetCursor = Math.max(0, Math.min(codeArea.text.length, _pendingCursorPos))
+        codeArea.cursorPosition = targetCursor
+        if (hasSaved) {
+            let maxX = Math.max(0, flick.contentWidth - flick.width)
+            let maxY = Math.max(0, flick.contentHeight - flick.height)
+            flick.contentX = Math.max(0, Math.min(maxX, _pendingScrollX))
+            flick.contentY = Math.max(0, Math.min(maxY, _pendingScrollY))
+        } else {
+            flick.contentX = 0
+            flick.contentY = 0
+        }
 
         _loading = false
-        refreshCursorState()
+        refreshCursorState(false)
         if (root.visible)
             codeArea.forceActiveFocus()
         scheduleVisualRefresh(seq)
@@ -184,8 +239,14 @@ Item {
         _loading = true
         _loadSeq += 1
         _pendingJumpLine = -1
+        _hasPendingViewState = false
+        _pendingScrollX = 0
+        _pendingScrollY = 0
+        _pendingCursorPos = 0
         _needsVisualRefresh = false
         completionOpen = false
+        signatureOpen = false
+        _sigDismissedOpenPos = -1
         flick.cancelFlick()
         filePath = ""
         fileName = ""
@@ -195,11 +256,27 @@ Item {
         flick.contentX = 0
         flick.contentY = 0
         _loading = false
-        refreshCursorState()
+        refreshCursorState(false)
     }
 
     function focusEditor() {
         codeArea.forceActiveFocus()
+    }
+
+    function invalidateProjectCaches() {
+        engine.invalidateProjectCaches()
+    }
+
+    function syncOpenBuffer(path, content) {
+        engine.updateOpenBuffer(path, content)
+    }
+
+    function removeOpenBuffer(path) {
+        engine.removeOpenBuffer(path)
+    }
+
+    function clearOpenBuffers() {
+        engine.clearOpenBuffers()
     }
 
     function lineStartOffset(lineNumber) {
@@ -227,6 +304,7 @@ Item {
     function jumpToLine(lineNumber) {
         if (lineNumber <= 0 || filePath.length === 0)
             return
+        _hasPendingViewState = false
         _pendingJumpLine = lineNumber
         let seq = _loadSeq
         let offset = lineStartOffset(lineNumber)
@@ -280,13 +358,84 @@ Item {
         return lines.join("\n")
     }
 
-    function refreshCursorState() {
+    function escapeHtml(s) {
+        if (!s)
+            return ""
+        return String(s)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+    }
+
+    function formattedSignatureHtml() {
+        if (!signatureInfo || !signatureInfo.found)
+            return ""
+        let retColor = Theme.isDark ? "#569CD6" : "#0000FF"
+        let fnColor = Theme.isDark ? "#DCDCAA" : "#795E26"
+        let activeColor = Theme.isDark ? "#4FC1FF" : "#0066CC"
+        let paramColor = Theme.isDark ? "#CCCCCC" : "#57606A"
+        let punctColor = Theme.isDark ? "#8A8A8A" : "#6E7781"
+
+        let html = ""
+        if (signatureInfo.returnType && signatureInfo.returnType.length > 0) {
+            html += "<span style='color:" + retColor + "'>" + escapeHtml(signatureInfo.returnType) + "</span> "
+        }
+        html += "<span style='color:" + fnColor + ";font-weight:600'>" + escapeHtml(signatureInfo.name) + "</span>"
+        html += "<span style='color:" + punctColor + "'>(</span>"
+
+        let params = signatureInfo.parameters ? signatureInfo.parameters : []
+        let activeIdx = signatureInfo.activeParameter >= 0 ? signatureInfo.activeParameter : 0
+        if (params.length > 0) {
+            let effectiveIdx = activeIdx
+            if (effectiveIdx >= params.length && params[params.length - 1].indexOf("...") >= 0) {
+                effectiveIdx = params.length - 1
+            }
+            for (let i = 0; i < params.length; ++i) {
+                if (i > 0)
+                    html += "<span style='color:" + punctColor + "'>, </span>"
+                let isVoidOnly = (params.length === 1 && params[0] === "void")
+                if (!isVoidOnly && i === effectiveIdx) {
+                    html += "<span style='color:" + activeColor + ";font-weight:700;text-decoration:underline'>"
+                            + escapeHtml(params[i]) + "</span>"
+                } else {
+                    html += "<span style='color:" + paramColor + "'>" + escapeHtml(params[i]) + "</span>"
+                }
+            }
+        }
+        html += "<span style='color:" + punctColor + "'>)</span>"
+        return html
+    }
+
+    function updateSignatureHelp(forceTrigger) {
+        if (_loading || filePath.length === 0 || !codeArea.activeFocus) {
+            signatureOpen = false
+            return
+        }
+        let info = engine.signatureHelpAt(codeArea.text, codeArea.cursorPosition, root.filePath, root.projectRoot)
+        if (info && info.found) {
+            if (!forceTrigger && info.openParenPos === _sigDismissedOpenPos) {
+                signatureOpen = false
+                return
+            }
+            if (forceTrigger)
+                _sigDismissedOpenPos = -1
+            signatureInfo = info
+            signatureOpen = true
+        } else {
+            signatureOpen = false
+            _sigDismissedOpenPos = -1
+        }
+    }
+
+    function refreshCursorState(scrollToCursor) {
         if (_loading)
             return
         cursorMeta = engine.lineColumnAt(codeArea.text, codeArea.cursorPosition)
         bracketMatch = engine.findMatchingBracket(codeArea.text, codeArea.cursorPosition)
         caretActivityTick += 1
-        ensureCursorVisible()
+        if (scrollToCursor !== false)
+            ensureCursorVisible()
+        updateSignatureHelp(false)
     }
 
     function ensureCursorVisible() {
@@ -313,7 +462,7 @@ Item {
             completionOpen = false
             return
         }
-        let list = engine.completionsFor(codeArea.text, codeArea.cursorPosition, root.projectRoot, forceTrigger)
+        let list = engine.completionsFor(codeArea.text, codeArea.cursorPosition, root.projectRoot, forceTrigger, root.filePath)
         if (list.length > 0) {
             completionItems = list
             completionIndex = 0
@@ -335,9 +484,15 @@ Item {
 
         codeArea.remove(start, end)
         codeArea.insert(start, insertText)
-        codeArea.cursorPosition = start + insertText.length + offset
+        codeArea.cursorPosition = Math.max(0, Math.min(codeArea.text.length, start + insertText.length + offset))
         completionOpen = false
         codeArea.forceActiveFocus()
+        if (insertText === "#include \"\"" || insertText === "#include <>") {
+            if (root.autoCompleteEnabled)
+                triggerCompletions(false)
+        } else {
+            updateSignatureHelp(true)
+        }
     }
 
     function toggleLineComment() {
@@ -494,6 +649,7 @@ Item {
     function kindBadgeColor(kind) {
         if (Theme.isDark) {
             if (kind === "F") return "#DCDCAA"
+            if (kind === "H") return "#C586C0"
             if (kind === "K") return "#C586C0"
             if (kind === "T") return "#4EC9B0"
             if (kind === "M") return "#4FC1FF"
@@ -502,6 +658,7 @@ Item {
             return "#9D9D9D"
         }
         if (kind === "F") return "#795E26"
+        if (kind === "H") return "#8250DF"
         if (kind === "K") return "#AF00DB"
         if (kind === "T") return "#267F99"
         if (kind === "M") return "#0070C1"
@@ -513,6 +670,7 @@ Item {
     function kindBadgeBg(kind) {
         if (Theme.isDark) {
             if (kind === "F") return "#33301D"
+            if (kind === "H") return "#332238"
             if (kind === "K") return "#332238"
             if (kind === "T") return "#1A3336"
             if (kind === "M") return "#1A334D"
@@ -521,6 +679,7 @@ Item {
             return "#2D2D2D"
         }
         if (kind === "F") return "#FEF7E6"
+        if (kind === "H") return "#F3ECFC"
         if (kind === "K") return "#F6EBFA"
         if (kind === "T") return "#E6F4F7"
         if (kind === "M") return "#E8F1FC"
@@ -967,6 +1126,7 @@ Item {
             onActiveFocusChanged: {
                 if (!activeFocus) {
                     root.completionOpen = false
+                    root.signatureOpen = false
                     root.linkModifierDown = false
                 }
             }
@@ -1051,6 +1211,15 @@ Item {
                     return
                 }
 
+                // Shift+Cmd+Space / Shift+Ctrl+Space 手动触发函数参数提示
+                if (((event.modifiers & Qt.MetaModifier) || (event.modifiers & Qt.ControlModifier))
+                    && (event.modifiers & Qt.ShiftModifier)
+                    && event.key === Qt.Key_Space) {
+                    root.updateSignatureHelp(true)
+                    event.accepted = true
+                    return
+                }
+
                 // Ctrl+Space / Meta+Space 手动触发补全
                 if (((event.modifiers & Qt.MetaModifier) || (event.modifiers & Qt.ControlModifier)) && event.key === Qt.Key_Space) {
                     root.triggerCompletions(true)
@@ -1080,6 +1249,11 @@ Item {
                         event.accepted = true
                         return
                     }
+                } else if (root.signatureOpen && event.key === Qt.Key_Escape) {
+                    root._sigDismissedOpenPos = root.signatureInfo.openParenPos
+                    root.signatureOpen = false
+                    event.accepted = true
+                    return
                 }
 
                 // 智能回车缩进
@@ -1113,6 +1287,8 @@ Item {
                 if (event.text.length === 1 && !(event.modifiers & Qt.ControlModifier) && !(event.modifiers & Qt.MetaModifier)) {
                     root.hoveredDiagnostics = []
                     if (root.handleAutoPair(event.text)) {
+                        if (event.text === "\"" && root.autoCompleteEnabled)
+                            root.triggerCompletions(false)
                         event.accepted = true
                         return
                     }
@@ -1134,14 +1310,114 @@ Item {
                     root.completionOpen = false
                     return
                 }
-                if (event.text.length === 1 && (/[A-Za-z0-9_#]/.test(event.text))) {
+                if (event.text === "(" || event.text === ",") {
+                    root._sigDismissedOpenPos = -1
+                    root.updateSignatureHelp(true)
+                    root.completionOpen = false
+                } else if (event.text === ")") {
+                    root.updateSignatureHelp(false)
+                    root.completionOpen = false
+                } else if (event.text.length === 1 && (/[A-Za-z0-9_#"<./-]/.test(event.text))) {
                     if (root.autoCompleteEnabled)
                         root.triggerCompletions(false)
                 } else if (event.key === Qt.Key_Backspace) {
                     if (root.completionOpen && root.autoCompleteEnabled)
                         root.triggerCompletions(false)
+                    root.updateSignatureHelp(false)
                 } else if (event.text.length === 1) {
                     root.completionOpen = false
+                }
+            }
+        }
+    }
+
+    // 浮动函数形参列表提示气泡（VS Code Signature Help 风格，置于当前行上方不遮挡补全弹窗）
+    Rectangle {
+        id: signaturePopup
+        visible: root.signatureOpen && root.signatureInfo.found
+        z: 22
+        width: Math.min(Math.max(260, root.width - lineGutter.width - 24), Math.min(580, sigCol.implicitWidth + 24))
+        height: sigCol.implicitHeight + 16
+        radius: 8
+        color: Theme.popupBg
+        border.width: 1
+        border.color: Theme.borderStrong
+
+        readonly property rect anchorRect: root.signatureInfo.openParenPos >= 0
+                                           ? codeArea.positionToRectangle(root.signatureInfo.openParenPos)
+                                           : codeArea.cursorRectangle
+        readonly property real desiredX: lineGutter.width + anchorRect.x - flick.contentX - 12
+        readonly property real aboveY: codeArea.cursorRectangle.y - flick.contentY - height - 6
+        readonly property real belowY: codeArea.cursorRectangle.y + Math.max(18, codeArea.cursorRectangle.height) - flick.contentY + 6
+
+        x: Math.max(lineGutter.width + 6, Math.min(root.width - width - 12, desiredX))
+        y: (aboveY >= 6)
+           ? aboveY
+           : (root.completionOpen ? Math.max(6, aboveY) : Math.min(root.height - height - 8, belowY))
+
+        ColumnLayout {
+            id: sigCol
+            anchors.fill: parent
+            anchors.margins: 8
+            spacing: 4
+
+            Text {
+                Layout.fillWidth: true
+                Layout.maximumWidth: 556
+                textFormat: Text.RichText
+                text: root.formattedSignatureHtml()
+                font.family: root.monoFont
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+                lineHeight: 1.35
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Rectangle {
+                    visible: root.signatureInfo.parameters && root.signatureInfo.parameters.length > 0
+                             && !(root.signatureInfo.parameters.length === 1 && root.signatureInfo.parameters[0] === "void")
+                    Layout.preferredWidth: paramIdxTxt.implicitWidth + 10
+                    Layout.preferredHeight: 16
+                    radius: 3
+                    color: Theme.accentSoft
+
+                    Text {
+                        id: paramIdxTxt
+                        anchors.centerIn: parent
+                        text: {
+                            let total = root.signatureInfo.parameters ? root.signatureInfo.parameters.length : 0
+                            let cur = Math.min(total, (root.signatureInfo.activeParameter >= 0 ? root.signatureInfo.activeParameter : 0) + 1)
+                            return qsTr("参数 ") + cur + "/" + total
+                        }
+                        font.pixelSize: 10
+                        font.weight: Font.Medium
+                        color: Theme.accent
+                    }
+                }
+
+                Text {
+                    visible: root.signatureInfo.brief && root.signatureInfo.brief.length > 0
+                    Layout.fillWidth: true
+                    text: root.signatureInfo.brief ? root.signatureInfo.brief : ""
+                    font.pixelSize: 11
+                    color: Theme.textSecondary
+                    elide: Text.ElideRight
+                }
+
+                Item {
+                    visible: !(root.signatureInfo.brief && root.signatureInfo.brief.length > 0)
+                    Layout.fillWidth: true
+                }
+
+                Text {
+                    visible: root.signatureInfo.sourceLocation && root.signatureInfo.sourceLocation.length > 0
+                    text: root.signatureInfo.sourceLocation ? root.signatureInfo.sourceLocation : ""
+                    font.family: root.monoFont
+                    font.pixelSize: 10
+                    color: Theme.textMuted
                 }
             }
         }
@@ -1152,7 +1428,7 @@ Item {
         id: completionPopup
         visible: root.completionOpen && root.completionItems.length > 0
         z: 20
-        width: 340
+        width: 390
         height: Math.min(240, root.completionItems.length * 28 + 8)
         radius: 8
         color: Theme.popupBg
@@ -1226,7 +1502,7 @@ Item {
                         font.pixelSize: 11
                         color: Theme.textMuted
                         elide: Text.ElideRight
-                        Layout.maximumWidth: 120
+                        Layout.maximumWidth: 168
                     }
                 }
 

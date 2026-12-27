@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls.Basic
+import QtQuick.Dialogs
 
 Popup {
     id: root
@@ -14,7 +15,7 @@ Popup {
     readonly property var categories: [
         { title: qsTr("外观与主题"), subtitle: qsTr("深色/浅色主题与配色") },
         { title: qsTr("编辑器"),     subtitle: qsTr("字体、字号、缩进与补全") },
-        { title: qsTr("构建与调试"), subtitle: qsTr("CMake、OpenOCD 与 GDB") },
+        { title: qsTr("项目与构建"), subtitle: qsTr("模板目录、CMake 与调试") },
         { title: qsTr("编译环境"),   subtitle: qsTr("Homebrew 与工具链检测") }
     ]
 
@@ -37,9 +38,27 @@ Popup {
 
     function openAtCategory(catIndex) {
         activeCategory = catIndex >= 0 ? catIndex : 0
+        templatesDirField.text = AppSettings.templatesDir
         ifaceField.text = AppSettings.openocdInterface
         portField.text = String(AppSettings.gdbPort)
         open()
+    }
+
+    Connections {
+        target: AppSettings
+        function onSettingsChanged() {
+            if (!templatesDirField.activeFocus)
+                templatesDirField.text = AppSettings.templatesDir
+        }
+    }
+
+    FolderDialog {
+        id: templatesFolderDialog
+        title: qsTr("选择项目模板保存目录")
+        onAccepted: {
+            AppSettings.templatesDir = selectedFolder.toString()
+            templatesDirField.text = AppSettings.templatesDir
+        }
     }
 
     Overlay.modal: Rectangle {
@@ -664,13 +683,101 @@ Popup {
                     }
 
                     // =========================================================
-                    // 2. 构建与调试设置
+                    // 2. 项目与构建设置
                     // =========================================================
                     ColumnLayout {
                         visible: root.activeCategory === 2
                         Layout.fillWidth: true
                         Layout.margins: 20
                         spacing: 10
+
+                        // 项目模板保存目录
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 96
+                            radius: 8
+                            color: Theme.surfaceCard
+                            border.width: 1
+                            border.color: Theme.border
+
+                            ColumnLayout {
+                                anchors.fill: parent
+                                anchors.margins: 12
+                                spacing: 8
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 2
+                                        Text {
+                                            text: qsTr("模板保存目录")
+                                            font.pixelSize: 13
+                                            font.weight: Font.Medium
+                                            color: Theme.textPrimary
+                                        }
+                                        Text {
+                                            text: qsTr("按芯片系列子目录（f1、f4、f7 等）管理模板，新建项目将自动遍历此目录")
+                                            font.pixelSize: 11
+                                            color: Theme.textMuted
+                                            elide: Text.ElideRight
+                                            Layout.fillWidth: true
+                                        }
+                                    }
+
+                                    SettingsBtn {
+                                        text: qsTr("打开目录")
+                                        onClicked: AppSettings.openTemplatesDirectory()
+                                    }
+
+                                    SettingsBtn {
+                                        text: qsTr("恢复默认")
+                                        disabled: AppSettings.templatesDir === AppSettings.defaultTemplatesDir
+                                        onClicked: {
+                                            AppSettings.templatesDir = AppSettings.defaultTemplatesDir
+                                            templatesDirField.text = AppSettings.templatesDir
+                                        }
+                                    }
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    TextField {
+                                        id: templatesDirField
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 30
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: 11
+                                        color: Theme.textPrimary
+                                        text: AppSettings.templatesDir
+                                        leftPadding: 10
+                                        rightPadding: 10
+                                        selectByMouse: true
+                                        background: Rectangle {
+                                            radius: 6
+                                            color: Theme.inputBg
+                                            border.width: 1
+                                            border.color: templatesDirField.activeFocus ? Theme.accent : Theme.borderStrong
+                                        }
+                                        onEditingFinished: {
+                                            if (text.trim().length > 0)
+                                                AppSettings.templatesDir = text.trim()
+                                            else
+                                                text = AppSettings.templatesDir
+                                        }
+                                    }
+
+                                    SettingsBtn {
+                                        text: qsTr("浏览...")
+                                        onClicked: templatesFolderDialog.open()
+                                    }
+                                }
+                            }
+                        }
 
                         SettingToggleRow {
                             title: qsTr("编译 / 烧录 / 调试前自动保存")

@@ -17,16 +17,29 @@ ApplicationWindow {
 
     Component.onCompleted: Theme.syncNativeAppearance()
 
+    onActiveChanged: {
+        if (active && projectManager.hasProject)
+            projectManager.checkExternalChanges()
+    }
+
 
     // =========================================================================
     // C++ 项目目录与文件读写后端（默认未打开任何目录）
     // =========================================================================
     ProjectManager {
         id: projectManager
+        onExternalTreeChanged: {
+            codeEditor.invalidateProjectCaches()
+            diagnosticsManager.invalidateCompileFlagsCache()
+        }
+        onExternalFileChanged: function(filePath, exists) {
+            window.handleExternalFileChange(filePath, exists)
+        }
     }
 
     TemplateManager {
         id: templateManager
+        templatesRootDir: AppSettings.templatesDir
     }
 
     ToolchainManager {
@@ -132,6 +145,36 @@ ApplicationWindow {
         }
     }
 
+    CreateDriverDialog {
+        id: createDriverDialog
+        projectManager: projectManager
+        onBeforeCMakeUpdate: function(cmakePath) {
+            window.saveTabByPathIfModified(cmakePath)
+        }
+        onDriverCreated: function(res) {
+            codeEditor.invalidateProjectCaches()
+            if (res.cmakeUpdated && res.cmakePath) {
+                window.reloadOpenTabFromDisk(res.cmakePath)
+                diagnosticsManager.invalidateCompileFlagsCache()
+            }
+            let createdMsg = "[Driver] 已创建驱动：" + res.sourceRelativePath
+            if (res.headerCreated && res.headerRelativePath)
+                createdMsg += "、" + res.headerRelativePath
+            if (res.cmakeUpdated)
+                createdMsg += "（已自动写入 CMakeLists.txt）"
+            else if (res.cmakeWarning && res.cmakeWarning.length > 0)
+                createdMsg += "（" + res.cmakeWarning + "）"
+            window.appendBuildLog(createdMsg)
+
+            if (res.headerCreated && res.headerPath && res.headerPath.length > 0) {
+                window.openFileTab(res.headerName, res.headerPath, res.headerRelativePath)
+            }
+            if (res.sourcePath && res.sourcePath.length > 0) {
+                window.openFileTab(res.sourceName, res.sourcePath, res.sourceRelativePath)
+            }
+        }
+    }
+
     // =========================================================================
     // 界面状态
     // =========================================================================
@@ -209,6 +252,10 @@ ApplicationWindow {
 
     readonly property bool hasActiveTab: activeTabIndex >= 0 && activeTabIndex < openTabsModel.count
 
+    function hasValidActiveTab() {
+        return activeTabIndex >= 0 && activeTabIndex < openTabsModel.count
+    }
+
     // 当前活动标签页的响应式快照（避免 ListModel.get() 绑定在标签增删切换时不刷新或晚于 loadDocument 更新）
     property bool activeTabOk: false
     property bool activeTabModified: false
@@ -217,6 +264,7 @@ ApplicationWindow {
     property string activeTabError: ""
     property string activeTabEncoding: "UTF-8"
     property string activeTabEol: "LF"
+    property string activeTabExternalState: ""
 
     // 已打开的编辑器标签页（默认为空）
     ListModel {
@@ -233,6 +281,7 @@ ApplicationWindow {
         if (debugManager.active)
             debugManager.stopDebug()
         openTabsModel.clear()
+        codeEditor.clearOpenBuffers()
         activeTabIndex = -1
         selectedTreePath = ""
         projectManager.openProject(folderUrl)
@@ -271,11 +320,130 @@ ApplicationWindow {
         if (debugManager.active)
             debugManager.stopDebug()
         openTabsModel.clear()
+        codeEditor.clearOpenBuffers()
         activeTabIndex = -1
         selectedTreePath = ""
         projectManager.closeProject()
         buildManager.updateProject("")
         appendBuildLog("[Workspace] 已关闭当前项目。")
+    }
+
+    function syncWatchedOpenFiles() {
+        let paths = []
+        for (let i = 0; i < openTabsModel.count; ++i) {
+            let p = openTabsModel.get(i).path
+            if (p && p.length > 0)
+                paths.push(p)
+        }
+        projectManager.setWatchedOpenFiles(paths)
+    }
+
+    function dismissActiveTabExternalNotice() {
+        if (!hasValidActiveTab())
+            return
+        openTabsModel.setProperty(activeTabIndex, "externalState", "")
+        activeTabExternalState = ""
+    }
+
+    function reloadActiveTabFromDisk() {
+        if (!hasValidActiveTab())
+            return
+        let tab = openTabsModel.get(activeTabIndex)
+        if (tab && tab.path)
+            reloadOpenTabFromDisk(tab.path)
+    }
+
+    function handleExternalFileChange(filePath, exists) {
+        if (!filePath || filePath.length === 0)
+            return
+        codeEditor.invalidateProjectCaches()
+        let lower = filePath.toLowerCase()
+        if (lower.endsWith("/cmakelists.txt") || lower.endsWith(".cmake")) {
+            diagnosticsManager.invalidateCompileFlagsCache()
+        }
+
+        for (let i = 0; i < openTabsModel.count; ++i) {
+            let tab = openTabsModel.get(i)
+            if (tab.path !== filePath)
+                continue
+
+            if (!exists) {
+                if (!tab.modified) {
+                    let errMsg = qsTr("该文件已在外部被删除或移动")
+                    openTabsModel.setProperty(i, "ok", false)
+                    openTabsModel.setProperty(i, "error", errMsg)
+                    openTabsModel.setProperty(i, "externalState", "deleted")
+                    codeEditor.removeOpenBuffer(filePath)
+                    if (i === activeTabIndex) {
+                        activeTabOk = false
+                        activeTabError = errMsg
+                        activeTabExternalState = "deleted"
+                        codeEditor.clearDocument()
+                        diagnosticsManager.clear()
+                    }
+                } else {
+                    openTabsModel.setProperty(i, "externalState", "deleted")
+                    if (i === activeTabIndex)
+                        activeTabExternalState = "deleted"
+                }
+                appendBuildLog("[Sync] 检测到文件已在外部被删除: " + tab.relativePath)
+                return
+            }
+
+            let res = projectManager.readFile(filePath)
+            if (res.ok && tab.ok && res.content === tab.content) {
+                if (tab.externalState && tab.externalState.length > 0) {
+                    openTabsModel.setProperty(i, "externalState", "")
+                    if (i === activeTabIndex)
+                        activeTabExternalState = ""
+                }
+                return
+            }
+
+            if (!tab.modified) {
+                let isOk = Boolean(res.ok)
+                openTabsModel.setProperty(i, "content", isOk ? res.content : "")
+                openTabsModel.setProperty(i, "ok", isOk)
+                openTabsModel.setProperty(i, "error", res.error ? res.error : "")
+                openTabsModel.setProperty(i, "encoding", res.encoding ? res.encoding : "UTF-8")
+                openTabsModel.setProperty(i, "eol", res.eol ? res.eol : "LF")
+                openTabsModel.setProperty(i, "externalState", "")
+                if (res.sizeText)
+                    openTabsModel.setProperty(i, "sizeText", res.sizeText)
+                if (res.lineCount)
+                    openTabsModel.setProperty(i, "lineCount", res.lineCount)
+                codeEditor.removeOpenBuffer(filePath)
+
+                if (i === activeTabIndex) {
+                    saveActiveTabViewState()
+                    let refreshed = openTabsModel.get(i)
+                    activeTabOk = isOk
+                    activeTabError = refreshed.error ? refreshed.error : ""
+                    activeTabEncoding = refreshed.encoding ? refreshed.encoding : "UTF-8"
+                    activeTabEol = refreshed.eol ? refreshed.eol : "LF"
+                    activeTabExternalState = ""
+                    if (isOk) {
+                        codeEditor.loadDocument(refreshed.path, refreshed.title, refreshed.content, {
+                            hasViewState: Boolean(refreshed.hasViewState),
+                            scrollX: refreshed.scrollX,
+                            scrollY: refreshed.scrollY,
+                            cursorPos: refreshed.cursorPos
+                        })
+                        triggerLiveDiagnosticsForActiveTab(true)
+                    } else {
+                        codeEditor.clearDocument()
+                        diagnosticsManager.clear()
+                    }
+                }
+                appendBuildLog("[Sync] 检测到外部修改，已自动刷新: " + tab.relativePath)
+            } else {
+                openTabsModel.setProperty(i, "externalState", "modified")
+                if (i === activeTabIndex)
+                    activeTabExternalState = "modified"
+                appendBuildLog("[Sync] 文件已在外部被修改（当前有未保存更改）: " + tab.relativePath)
+            }
+            return
+        }
     }
 
     function saveAllModifiedTabs() {
@@ -285,11 +453,73 @@ ApplicationWindow {
                 let res = projectManager.saveFile(tab.path, tab.content)
                 if (res.ok) {
                     openTabsModel.setProperty(i, "modified", false)
+                    openTabsModel.setProperty(i, "externalState", "")
+                    codeEditor.removeOpenBuffer(tab.path)
+                    if (res.sizeText)
+                        openTabsModel.setProperty(i, "sizeText", res.sizeText)
+                    if (i === activeTabIndex) {
+                        activeTabModified = false
+                        activeTabExternalState = ""
+                    }
+                }
+            }
+        }
+    }
+
+    function saveTabByPathIfModified(filePath) {
+        if (!filePath || filePath.length === 0)
+            return
+        for (let i = 0; i < openTabsModel.count; ++i) {
+            let tab = openTabsModel.get(i)
+            if (tab.path === filePath && tab.ok && tab.modified) {
+                let res = projectManager.saveFile(tab.path, tab.content)
+                if (res.ok) {
+                    openTabsModel.setProperty(i, "modified", false)
                     if (res.sizeText)
                         openTabsModel.setProperty(i, "sizeText", res.sizeText)
                     if (i === activeTabIndex)
                         activeTabModified = false
                 }
+                return
+            }
+        }
+    }
+
+    function reloadOpenTabFromDisk(filePath) {
+        if (!filePath || filePath.length === 0)
+            return
+        for (let i = 0; i < openTabsModel.count; ++i) {
+            let tab = openTabsModel.get(i)
+            if (tab.path === filePath) {
+                let res = projectManager.readFile(filePath)
+                if (res.ok) {
+                    openTabsModel.setProperty(i, "content", res.content)
+                    openTabsModel.setProperty(i, "modified", false)
+                    openTabsModel.setProperty(i, "ok", true)
+                    openTabsModel.setProperty(i, "error", "")
+                    openTabsModel.setProperty(i, "externalState", "")
+                    codeEditor.removeOpenBuffer(filePath)
+                    if (res.sizeText)
+                        openTabsModel.setProperty(i, "sizeText", res.sizeText)
+                    if (res.lineCount)
+                        openTabsModel.setProperty(i, "lineCount", res.lineCount)
+                    if (i === activeTabIndex) {
+                        saveActiveTabViewState()
+                        let refreshed = openTabsModel.get(i)
+                        activeTabOk = true
+                        activeTabModified = false
+                        activeTabError = ""
+                        activeTabExternalState = ""
+                        codeEditor.loadDocument(refreshed.path, refreshed.title, refreshed.content, {
+                            hasViewState: Boolean(refreshed.hasViewState),
+                            scrollX: refreshed.scrollX,
+                            scrollY: refreshed.scrollY,
+                            cursorPos: refreshed.cursorPos
+                        })
+                        triggerLiveDiagnosticsForActiveTab(true)
+                    }
+                }
+                return
             }
         }
     }
@@ -402,6 +632,7 @@ ApplicationWindow {
         } else if (isDir && selectedTreePath.startsWith(prefix)) {
             selectedTreePath = newPath + selectedTreePath.substring(oldPath.length)
         }
+        syncWatchedOpenFiles()
     }
 
     function closeTabsUnderPath(deletedPath, isDir) {
@@ -442,17 +673,43 @@ ApplicationWindow {
             encoding: res.encoding ? res.encoding : "UTF-8",
             eol: res.eol ? res.eol : "LF",
             sizeText: res.sizeText ? res.sizeText : "",
-            lineCount: res.lineCount ? res.lineCount : 1
+            lineCount: res.lineCount ? res.lineCount : 1,
+            scrollX: 0.0,
+            scrollY: 0.0,
+            cursorPos: 0,
+            hasViewState: false,
+            externalState: ""
         })
+        syncWatchedOpenFiles()
         selectedTreePath = filePath
         activeTabIndex = openTabsModel.count - 1
+    }
+
+    function saveActiveTabViewState() {
+        let state = codeEditor.currentViewState()
+        if (!state || !state.valid || !state.path || state.path.length === 0)
+            return
+        for (let i = 0; i < openTabsModel.count; ++i) {
+            if (openTabsModel.get(i).path === state.path) {
+                openTabsModel.setProperty(i, "scrollX", state.scrollX)
+                openTabsModel.setProperty(i, "scrollY", state.scrollY)
+                openTabsModel.setProperty(i, "cursorPos", state.cursorPos)
+                openTabsModel.setProperty(i, "hasViewState", true)
+                return
+            }
+        }
     }
 
     function closeFileTab(index) {
         if (index < 0 || index >= openTabsModel.count)
             return
         let closingActive = (index === activeTabIndex)
+        let closedPath = openTabsModel.get(index).path
+        if (!closingActive)
+            saveActiveTabViewState()
         openTabsModel.remove(index)
+        codeEditor.removeOpenBuffer(closedPath)
+        syncWatchedOpenFiles()
         if (openTabsModel.count === 0) {
             activeTabIndex = -1
         } else if (activeTabIndex >= openTabsModel.count) {
@@ -465,7 +722,7 @@ ApplicationWindow {
     }
 
     function triggerLiveDiagnosticsForActiveTab(immediate) {
-        if (!AppSettings.liveDiagnostics || !hasActiveTab) {
+        if (!AppSettings.liveDiagnostics || !hasValidActiveTab()) {
             diagnosticsManager.clear()
             return
         }
@@ -478,7 +735,7 @@ ApplicationWindow {
     }
 
     function saveCurrentTab() {
-        if (!hasActiveTab)
+        if (!hasValidActiveTab())
             return
         let tab = openTabsModel.get(activeTabIndex)
         if (!tab.ok)
@@ -486,9 +743,13 @@ ApplicationWindow {
         let res = projectManager.saveFile(tab.path, tab.content)
         if (res.ok) {
             openTabsModel.setProperty(activeTabIndex, "modified", false)
+            openTabsModel.setProperty(activeTabIndex, "externalState", "")
             activeTabModified = false
+            activeTabExternalState = ""
+            codeEditor.removeOpenBuffer(tab.path)
             if (res.sizeText)
                 openTabsModel.setProperty(activeTabIndex, "sizeText", res.sizeText)
+            codeEditor.invalidateProjectCaches()
             appendBuildLog("[File] 已保存: " + tab.relativePath)
             triggerLiveDiagnosticsForActiveTab(true)
         } else {
@@ -497,9 +758,11 @@ ApplicationWindow {
     }
 
     function syncEditorFromActiveTab() {
-        if (hasActiveTab) {
+        saveActiveTabViewState()
+        if (hasValidActiveTab()) {
             let tab = openTabsModel.get(activeTabIndex)
             let isOk = Boolean(tab.ok)
+            let sameLoadedDoc = isOk && activeTabOk && codeEditor.filePath === tab.path
             activeTabOk = isOk
             activeTabModified = Boolean(tab.modified)
             activeTabTitle = tab.title ? tab.title : ""
@@ -507,9 +770,17 @@ ApplicationWindow {
             activeTabError = tab.error ? tab.error : ""
             activeTabEncoding = tab.encoding ? tab.encoding : "UTF-8"
             activeTabEol = tab.eol ? tab.eol : "LF"
+            activeTabExternalState = tab.externalState ? tab.externalState : ""
             selectedTreePath = tab.path
             if (isOk) {
-                codeEditor.loadDocument(tab.path, tab.title, tab.content)
+                if (!sameLoadedDoc) {
+                    codeEditor.loadDocument(tab.path, tab.title, tab.content, {
+                        hasViewState: Boolean(tab.hasViewState),
+                        scrollX: tab.scrollX,
+                        scrollY: tab.scrollY,
+                        cursorPos: tab.cursorPos
+                    })
+                }
                 if (AppSettings.liveDiagnostics)
                     diagnosticsManager.scheduleCheck(tab.path, tab.content, projectManager.rootPath, true)
                 else
@@ -526,12 +797,14 @@ ApplicationWindow {
             activeTabError = ""
             activeTabEncoding = "UTF-8"
             activeTabEol = "LF"
+            activeTabExternalState = ""
             codeEditor.clearDocument()
             diagnosticsManager.clear()
         }
     }
 
     function applyEditorEdit(editedPath, newContent, newLineCount) {
+        codeEditor.syncOpenBuffer(editedPath, newContent)
         for (let i = 0; i < openTabsModel.count; ++i) {
             if (openTabsModel.get(i).path === editedPath) {
                 openTabsModel.setProperty(i, "content", newContent)
@@ -941,6 +1214,13 @@ ApplicationWindow {
                 ctx.stroke()
             } else if (name === "stop") {
                 ctx.strokeRect(4, 4, 8, 8)
+            } else if (name === "plus") {
+                ctx.beginPath()
+                ctx.moveTo(8, 3.2)
+                ctx.lineTo(8, 12.8)
+                ctx.moveTo(3.2, 8)
+                ctx.lineTo(12.8, 8)
+                ctx.stroke()
             } else if (name === "collapseAll") {
                 ctx.strokeRect(2.5, 2.5, 8.5, 8.5)
                 ctx.beginPath()
@@ -2000,13 +2280,22 @@ ApplicationWindow {
 
                                 ToolbarButton {
                                     visible: window.activeActivityIndex === 0 && projectManager.hasProject
+                                    iconName: "plus"
+                                    tip: qsTr("新建驱动 (创建至 Drivers 并自动同步 CMake)")
+                                    onClicked: createDriverDialog.openDialog()
+                                }
+
+                                ToolbarButton {
+                                    visible: window.activeActivityIndex === 0 && projectManager.hasProject
                                     iconName: "collapseAll"
+                                    tip: qsTr("折叠所有目录")
                                     onClicked: projectManager.collapseAll()
                                 }
 
                                 ToolbarButton {
                                     visible: window.activeActivityIndex === 0 && projectManager.hasProject
                                     iconName: "refresh"
+                                    tip: qsTr("刷新项目目录")
                                     onClicked: projectManager.refresh()
                                 }
                             }
@@ -2391,6 +2680,90 @@ ApplicationWindow {
                                           : ""
                                     font.pixelSize: 11
                                     color: Theme.textMuted
+                                }
+
+                                Rectangle {
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.bottom: parent.bottom
+                                    height: 1
+                                    color: Theme.borderSubtle
+                                }
+                            }
+
+                            // 外部修改冲突提示条（仅当已打开文件存在未保存修改且外部变更时显示）
+                            Rectangle {
+                                visible: window.hasActiveTab && window.activeTabOk && window.activeTabExternalState.length > 0
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 32
+                                color: Theme.warningSoft
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 14
+                                    anchors.rightMargin: 12
+                                    spacing: 10
+
+                                    Text {
+                                        text: window.activeTabExternalState === "deleted"
+                                              ? qsTr("该文件已在外部被删除或移动，按 ⌘S 可重新保存当前内容。")
+                                              : qsTr("该文件已在外部被修改，当前标签页有未保存的更改。")
+                                        font.pixelSize: 11
+                                        font.weight: Font.Medium
+                                        color: Theme.warning
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+
+                                    Rectangle {
+                                        visible: window.activeTabExternalState === "modified"
+                                        Layout.preferredWidth: reloadExtTxt.implicitWidth + 16
+                                        Layout.preferredHeight: 22
+                                        radius: 4
+                                        color: reloadExtMouse.containsMouse ? Theme.accentHover : Theme.accent
+
+                                        Text {
+                                            id: reloadExtTxt
+                                            anchors.centerIn: parent
+                                            text: qsTr("重新加载外部版本")
+                                            font.pixelSize: 11
+                                            font.weight: Font.Medium
+                                            color: "#FFFFFF"
+                                        }
+
+                                        MouseArea {
+                                            id: reloadExtMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: window.reloadActiveTabFromDisk()
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        Layout.preferredWidth: keepLocalTxt.implicitWidth + 14
+                                        Layout.preferredHeight: 22
+                                        radius: 4
+                                        color: keepLocalMouse.containsMouse ? Theme.buttonHoverBg : Theme.buttonBg
+                                        border.width: 1
+                                        border.color: Theme.borderStrong
+
+                                        Text {
+                                            id: keepLocalTxt
+                                            anchors.centerIn: parent
+                                            text: window.activeTabExternalState === "deleted" ? qsTr("知道了") : qsTr("保留本地修改")
+                                            font.pixelSize: 11
+                                            color: Theme.textPrimary
+                                        }
+
+                                        MouseArea {
+                                            id: keepLocalMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: window.dismissActiveTabExternalNotice()
+                                        }
+                                    }
                                 }
 
                                 Rectangle {

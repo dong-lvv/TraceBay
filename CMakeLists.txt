@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(TraceBay VERSION 1.1 LANGUAGES CXX OBJCXX)
+project(TraceBay VERSION 1.2 LANGUAGES CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(QT_QML_GENERATE_QMLLS_INI ON)
@@ -64,6 +64,7 @@ qt_add_qml_module(appTraceBay
         SettingsDialog.qml
         NewProjectDialog.qml
         SaveTemplateDialog.qml
+        CreateDriverDialog.qml
         DisassemblyAnalyzerWindow.qml
     RESOURCES
         assets/AppIcon.png
@@ -93,10 +94,6 @@ set_target_properties(appTraceBay PROPERTIES
 
 target_link_libraries(appTraceBay
     PRIVATE Qt6::Quick
-)
-
-target_compile_definitions(appTraceBay
-    PRIVATE TRACEBAY_BUILTIN_TEMPLATES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/templates"
 )
 
 if(APPLE)

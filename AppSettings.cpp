@@ -1,6 +1,9 @@
 #include "AppSettings.h"
 
+#include <QDir>
+#include <QProcess>
 #include <QSettings>
+#include <QUrl>
 
 AppSettings::AppSettings(QObject *parent)
     : QObject(parent)
@@ -15,6 +18,12 @@ AppSettings::AppSettings(QObject *parent)
     m_showLineNumbers      = s.value(QStringLiteral("editor/showLineNumbers"), true).toBool();
     m_highlightCurrentLine = s.value(QStringLiteral("editor/highlightCurrentLine"), true).toBool();
     m_liveDiagnostics      = s.value(QStringLiteral("editor/liveDiagnostics"), true).toBool();
+
+    const QString defTplDir = defaultTemplatesDir();
+    m_templatesDir         = s.value(QStringLiteral("templates/directory"), defTplDir).toString().trimmed();
+    if (m_templatesDir.isEmpty())
+        m_templatesDir = defTplDir;
+    m_templatesDir = QDir::cleanPath(m_templatesDir);
 
     m_autoSaveBeforeBuild  = s.value(QStringLiteral("build/autoSaveBeforeBuild"), true).toBool();
     m_buildJobs            = qBound(0, s.value(QStringLiteral("build/jobs"), 0).toInt(), 32);
@@ -38,6 +47,7 @@ void AppSettings::save()
     s.setValue(QStringLiteral("editor/highlightCurrentLine"), m_highlightCurrentLine);
     s.setValue(QStringLiteral("editor/liveDiagnostics"), m_liveDiagnostics);
 
+    s.setValue(QStringLiteral("templates/directory"), m_templatesDir);
     s.setValue(QStringLiteral("build/autoSaveBeforeBuild"), m_autoSaveBeforeBuild);
     s.setValue(QStringLiteral("build/jobs"), m_buildJobs);
     s.setValue(QStringLiteral("debug/openocdInterface"), m_openocdInterface);
@@ -191,6 +201,47 @@ void AppSettings::setLiveDiagnostics(bool enabled)
     emit settingsChanged();
 }
 
+QString AppSettings::defaultTemplatesDir() const
+{
+    return QDir::cleanPath(QDir(QDir::homePath()).filePath(QStringLiteral("TraceBay/templates")));
+}
+
+QString AppSettings::templatesDir() const
+{
+    return m_templatesDir.isEmpty() ? defaultTemplatesDir() : m_templatesDir;
+}
+
+void AppSettings::setTemplatesDir(const QString &dirOrUrl)
+{
+    QString path = dirOrUrl.trimmed();
+    if (path.isEmpty()) {
+        path = defaultTemplatesDir();
+    } else {
+        const QUrl url(path);
+        if (url.isLocalFile())
+            path = url.toLocalFile();
+    }
+    path = QDir::cleanPath(path);
+    if (m_templatesDir == path)
+        return;
+    m_templatesDir = path;
+    save();
+    emit settingsChanged();
+}
+
+void AppSettings::openTemplatesDirectory() const
+{
+    const QString dirPath = templatesDir();
+    QDir().mkpath(dirPath);
+#ifdef Q_OS_MACOS
+    QProcess::startDetached(QStringLiteral("/usr/bin/open"), {dirPath});
+#elif defined(Q_OS_WIN)
+    QProcess::startDetached(QStringLiteral("explorer.exe"), {QDir::toNativeSeparators(dirPath)});
+#else
+    QProcess::startDetached(QStringLiteral("xdg-open"), {dirPath});
+#endif
+}
+
 void AppSettings::resetToDefaults()
 {
     m_editorFontSize = 13;
@@ -203,6 +254,7 @@ void AppSettings::resetToDefaults()
     m_highlightCurrentLine = true;
     m_liveDiagnostics = true;
 
+    m_templatesDir = defaultTemplatesDir();
     m_autoSaveBeforeBuild = true;
     m_buildJobs = 0;
     m_openocdInterface = QStringLiteral("interface/stlink.cfg");

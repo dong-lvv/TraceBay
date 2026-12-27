@@ -1,6 +1,5 @@
 #include "TemplateManager.h"
 
-#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -48,11 +47,38 @@ bool shouldSkipEntry(const QString &name, bool isDir, bool excludeTemplateManife
     return false;
 }
 
+QString familyDisplayFromSeries(const QString &seriesDir)
+{
+    const QString lower = seriesDir.trimmed().toLower();
+    static const QRegularExpression stmSeriesRe(QStringLiteral("^[fghluw][0-9][a-z0-9]?$"));
+    if (stmSeriesRe.match(lower).hasMatch())
+        return QStringLiteral("STM32") + lower.toUpper();
+    return seriesDir.toUpper();
+}
+
 } // namespace
 
 TemplateManager::TemplateManager(QObject *parent)
     : QObject(parent)
 {
+    m_templatesRootDir = QDir::cleanPath(QDir(QDir::homePath()).filePath(QStringLiteral("TraceBay/templates")));
+    refresh();
+}
+
+QString TemplateManager::templatesRootDir() const
+{
+    return m_templatesRootDir;
+}
+
+void TemplateManager::setTemplatesRootDir(const QString &dirOrUrl)
+{
+    QString clean = normalizePath(dirOrUrl);
+    if (clean.isEmpty())
+        clean = QDir::cleanPath(QDir(QDir::homePath()).filePath(QStringLiteral("TraceBay/templates")));
+    if (m_templatesRootDir == clean)
+        return;
+    m_templatesRootDir = clean;
+    emit templatesRootDirChanged();
     refresh();
 }
 
@@ -64,34 +90,6 @@ QVariantList TemplateManager::templates() const
 QStringList TemplateManager::families() const
 {
     return m_families;
-}
-
-QString TemplateManager::builtInTemplatesDir() const
-{
-    const QString appDir = QCoreApplication::applicationDirPath();
-    const QStringList candidates = {
-        QDir(appDir).cleanPath(appDir + QStringLiteral("/../Resources/templates")),
-        QDir(appDir).filePath(QStringLiteral("templates")),
-#ifdef TRACEBAY_BUILTIN_TEMPLATES_DIR
-        QStringLiteral(TRACEBAY_BUILTIN_TEMPLATES_DIR),
-#endif
-        QDir::current().filePath(QStringLiteral("templates"))
-    };
-
-    for (const QString &dir : candidates) {
-        if (!dir.isEmpty() && QFileInfo::exists(dir) && QFileInfo(dir).isDir()) {
-            return QFileInfo(dir).absoluteFilePath();
-        }
-    }
-    return candidates.first();
-}
-
-QString TemplateManager::userTemplatesDir() const
-{
-    QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
-    if (docs.isEmpty())
-        docs = QDir::homePath();
-    return QDir(docs).filePath(QStringLiteral("TraceBay/Templates"));
 }
 
 QString TemplateManager::defaultProjectsDir() const
@@ -113,37 +111,107 @@ QString TemplateManager::normalizePath(const QString &urlOrPath) const
     return QDir::cleanPath(trimmed);
 }
 
+QString TemplateManager::seriesFolderFor(const QString &familyOrSeries) const
+{
+    QString s = familyOrSeries.trimmed().toLower();
+    if (s.startsWith(QStringLiteral("stm32")))
+        s = s.mid(5);
+    if (s.endsWith(QLatin1Char('x')) && s.size() >= 3)
+        s.chop(1);
+
+    // Extract short series like f1, f4, f7, g0, g4, h7, l4, u5, wb, wl
+    static const QRegularExpression shortSeriesRe(QStringLiteral("^([fghluw][0-9bwl])"));
+    const QRegularExpressionMatch m = shortSeriesRe.match(s);
+    if (m.hasMatch())
+        return m.captured(1);
+
+    QString slug = sanitizeFolderSlug(s).toLower();
+    if (slug.isEmpty() || slug == QStringLiteral("custom_template"))
+        return QStringLiteral("other");
+    return slug;
+}
+
+void TemplateManager::ensureDefaultSeriesDirs(const QString &rootDir) const
+{
+    if (rootDir.isEmpty())
+        return;
+    QDir root(rootDir);
+    if (!root.exists())
+        QDir().mkpath(rootDir);
+
+    static const QStringList kDefaultSeries = {
+        QStringLiteral("f1"),
+        QStringLiteral("f4"),
+        QStringLiteral("f7")
+    };
+    for (const QString &sub : kDefaultSeries) {
+        const QString subPath = root.filePath(sub);
+        if (!QFileInfo::exists(subPath))
+            QDir().mkpath(subPath);
+    }
+}
+
+bool TemplateManager::isTemplateProjectDir(const QString &dirPath) const
+{
+    QDir d(dirPath);
+    return QFileInfo::exists(d.filePath(QStringLiteral("CMakeLists.txt")))
+           || QFileInfo::exists(d.filePath(QStringLiteral("template.json")));
+}
+
 void TemplateManager::refresh()
 {
     m_entries.clear();
     m_templates.clear();
     m_families.clear();
 
-    const QString builtInDir = builtInTemplatesDir();
-    if (QDir(builtInDir).exists()) {
-        scanTemplatesDir(builtInDir, true);
+    ensureDefaultSeriesDirs(m_templatesRootDir);
+
+    QSet<QString> seenSeries;
+    QDir rootDir(m_templatesRootDir);
+    if (rootDir.exists()) {
+        const QFileInfoList topDirs = rootDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+        for (const QFileInfo &topInfo : topDirs) {
+            const QString topName = topInfo.fileName();
+            if (topName.startsWith(QLatin1Char('.')))
+                continue;
+            const QString topPath = topInfo.absoluteFilePath();
+
+            if (isTemplateProjectDir(topPath)) {
+                // Direct template placed right under templatesRootDir
+                TemplateEntry entry = loadTemplateEntry(topPath, QString());
+                seenSeries.insert(entry.seriesDir);
+                m_entries.append(entry);
+            } else {
+                // Series folder (e.g. f1, f4, f7, g4, h7, ...)
+                const QString seriesKey = topName.toLower();
+                seenSeries.insert(seriesKey);
+
+                QDir seriesDir(topPath);
+                const QFileInfoList projectDirs = seriesDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+                for (const QFileInfo &projInfo : projectDirs) {
+                    if (projInfo.fileName().startsWith(QLatin1Char('.')))
+                        continue;
+                    const QString projPath = projInfo.absoluteFilePath();
+                    if (isTemplateProjectDir(projPath)) {
+                        m_entries.append(loadTemplateEntry(projPath, seriesKey));
+                    }
+                }
+            }
+        }
     }
 
-    const QString userDir = userTemplatesDir();
-    if (QDir(userDir).exists()) {
-        scanTemplatesDir(userDir, false);
-    }
-
-    // Sort: built-in first, then family, then name
     std::sort(m_entries.begin(), m_entries.end(), [](const TemplateEntry &a, const TemplateEntry &b) {
-        if (a.isBuiltIn != b.isBuiltIn)
-            return a.isBuiltIn > b.isBuiltIn;
-        const int famCmp = QString::compare(a.family, b.family, Qt::CaseInsensitive);
-        if (famCmp != 0)
-            return famCmp < 0;
+        const int sCmp = QString::compare(a.seriesDir, b.seriesDir, Qt::CaseInsensitive);
+        if (sCmp != 0)
+            return sCmp < 0;
         return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
     });
 
-    QSet<QString> seenFamilies;
     for (const TemplateEntry &e : m_entries) {
         QVariantMap item;
         item[QStringLiteral("id")] = e.id;
         item[QStringLiteral("name")] = e.name;
+        item[QStringLiteral("seriesDir")] = e.seriesDir;
         item[QStringLiteral("family")] = e.family;
         item[QStringLiteral("mcu")] = e.mcu;
         item[QStringLiteral("framework")] = e.framework;
@@ -151,15 +219,11 @@ void TemplateManager::refresh()
         item[QStringLiteral("entryFile")] = e.entryFile;
         item[QStringLiteral("tags")] = e.tags;
         item[QStringLiteral("sourcePath")] = e.sourcePath;
-        item[QStringLiteral("isBuiltIn")] = e.isBuiltIn;
         item[QStringLiteral("isCubeMx")] = e.isCubeMx;
         m_templates.append(item);
-
-        if (!e.family.isEmpty())
-            seenFamilies.insert(e.family);
     }
 
-    m_families = seenFamilies.values();
+    m_families = seenSeries.values();
     std::sort(m_families.begin(), m_families.end(), [](const QString &a, const QString &b) {
         return QString::compare(a, b, Qt::CaseInsensitive) < 0;
     });
@@ -167,26 +231,11 @@ void TemplateManager::refresh()
     emit templatesChanged();
 }
 
-void TemplateManager::scanTemplatesDir(const QString &baseDir, bool builtIn)
-{
-    QDir dir(baseDir);
-    const QFileInfoList subdirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
-    for (const QFileInfo &sub : subdirs) {
-        const QString subPath = sub.absoluteFilePath();
-        const bool hasCmake = QFileInfo::exists(QDir(subPath).filePath(QStringLiteral("CMakeLists.txt")));
-        const bool hasManifest = QFileInfo::exists(QDir(subPath).filePath(QStringLiteral("template.json")));
-        if (!hasCmake && !hasManifest)
-            continue;
-        m_entries.append(loadTemplateEntry(subPath, builtIn));
-    }
-}
-
-TemplateManager::TemplateEntry TemplateManager::loadTemplateEntry(const QString &dirPath, bool builtIn) const
+TemplateManager::TemplateEntry TemplateManager::loadTemplateEntry(const QString &dirPath, const QString &seriesDir) const
 {
     QFileInfo dirInfo(dirPath);
     TemplateEntry entry;
     entry.sourcePath = dirInfo.absoluteFilePath();
-    entry.isBuiltIn = builtIn;
 
     QString inferredFamily;
     QString inferredMcu;
@@ -194,16 +243,17 @@ TemplateManager::TemplateEntry TemplateManager::loadTemplateEntry(const QString 
     bool inferredCubeMx = false;
     inferMetadataFromProject(entry.sourcePath, &inferredFamily, &inferredMcu, &inferredFramework, &inferredCubeMx);
 
-    entry.id = (builtIn ? QStringLiteral("builtin:") : QStringLiteral("user:")) + dirInfo.fileName();
+    const QString effectiveSeries = !seriesDir.isEmpty() ? seriesDir : seriesFolderFor(inferredFamily);
+    entry.seriesDir = effectiveSeries;
+    entry.id = effectiveSeries + QLatin1Char('/') + dirInfo.fileName();
     entry.name = dirInfo.fileName();
-    entry.family = inferredFamily;
-    entry.mcu = inferredMcu;
+    entry.family = !seriesDir.isEmpty() ? familyDisplayFromSeries(seriesDir) : inferredFamily;
+    entry.mcu = inferredMcu.isEmpty() ? entry.family : inferredMcu;
     entry.framework = inferredFramework;
     entry.isCubeMx = inferredCubeMx;
     entry.entryFile = detectEntryFile(entry.sourcePath);
-    entry.description = builtIn
-        ? QStringLiteral("内置 STM32 CMake 工程模板。")
-        : QStringLiteral("用户自定义 STM32 CMake 工程模板。");
+    entry.description = QStringLiteral("位于 %1/%2 的 STM32 CMake 工程模板。")
+                            .arg(effectiveSeries, dirInfo.fileName());
 
     QFile mf(QDir(entry.sourcePath).filePath(QStringLiteral("template.json")));
     if (mf.open(QIODevice::ReadOnly)) {
@@ -211,9 +261,6 @@ TemplateManager::TemplateEntry TemplateManager::loadTemplateEntry(const QString 
         mf.close();
         if (doc.isObject()) {
             const QJsonObject obj = doc.object();
-            const QString idVal = obj.value(QStringLiteral("id")).toString().trimmed();
-            if (!idVal.isEmpty())
-                entry.id = (builtIn ? QStringLiteral("builtin:") : QStringLiteral("user:")) + idVal;
             const QString nameVal = obj.value(QStringLiteral("name")).toString().trimmed();
             if (!nameVal.isEmpty())
                 entry.name = nameVal;
@@ -245,7 +292,6 @@ TemplateManager::TemplateEntry TemplateManager::loadTemplateEntry(const QString 
         if (!entry.framework.isEmpty())
             entry.tags.append(entry.framework);
         entry.tags.append(entry.isCubeMx ? QStringLiteral("CubeMX") : QStringLiteral("CMake"));
-        entry.tags.append(builtIn ? QStringLiteral("内置") : QStringLiteral("我的模板"));
     }
 
     return entry;
@@ -437,7 +483,6 @@ bool TemplateManager::patchProjectName(const QString &projectDir,
     const QString cmakeSafe = sanitizeCmakeName(projectName);
     QDir dir(projectDir);
 
-    // 1. Update CMakeLists.txt
     const QString cmakePath = dir.filePath(QStringLiteral("CMakeLists.txt"));
     if (QFileInfo::exists(cmakePath)) {
         QFile f(cmakePath);
@@ -450,7 +495,6 @@ bool TemplateManager::patchProjectName(const QString &projectDir,
         f.close();
 
         bool patched = false;
-        // CubeMX style: set(CMAKE_PROJECT_NAME oldName)
         static const QRegularExpression cmakeProjVarRe(
             QStringLiteral("(\\bset\\s*\\(\\s*CMAKE_PROJECT_NAME\\s+)([^\\s\\)]+)"),
             QRegularExpression::CaseInsensitiveOption);
@@ -459,7 +503,6 @@ bool TemplateManager::patchProjectName(const QString &projectDir,
             patched = true;
         }
 
-        // Standard CMake style: project(oldName C ASM) — skip if using ${...}
         if (!patched) {
             static const QRegularExpression projectRe(
                 QStringLiteral("(\\bproject\\s*\\(\\s*)(?!\\$\\{)([^\\s\\)]+)"),
@@ -478,7 +521,6 @@ bool TemplateManager::patchProjectName(const QString &projectDir,
         f.close();
     }
 
-    // 2. If template came from CubeMX (*.ioc), rename & patch project name inside .ioc
     const QStringList iocs = dir.entryList({QStringLiteral("*.ioc")}, QDir::Files);
     if (iocs.size() == 1) {
         const QString oldIocPath = dir.filePath(iocs.first());
@@ -605,17 +647,22 @@ QVariantMap TemplateManager::saveProjectAsTemplate(const QString &projectRoot,
         return res;
     }
 
-    const QString baseUserDir = userTemplatesDir();
-    if (!QDir().mkpath(baseUserDir)) {
-        res[QStringLiteral("error")] = QStringLiteral("无法创建用户模板目录：%1").arg(baseUserDir);
+    QString inferredFam, inferredMcu, inferredFw;
+    bool isCubeMx = false;
+    inferMetadataFromProject(srcRoot, &inferredFam, &inferredMcu, &inferredFw, &isCubeMx);
+
+    const QString seriesDir = seriesFolderFor(family.trimmed().isEmpty() ? inferredFam : family);
+    const QString seriesPath = QDir(m_templatesRootDir).filePath(seriesDir);
+    if (!QDir().mkpath(seriesPath)) {
+        res[QStringLiteral("error")] = QStringLiteral("无法创建模板目录：%1").arg(seriesPath);
         return res;
     }
 
     QString slug = sanitizeFolderSlug(trimmedName);
-    QString targetDir = QDir(baseUserDir).filePath(slug);
+    QString targetDir = QDir(seriesPath).filePath(slug);
     int suffix = 2;
     while (QFileInfo::exists(targetDir)) {
-        targetDir = QDir(baseUserDir).filePath(QStringLiteral("%1_%2").arg(slug).arg(suffix++));
+        targetDir = QDir(seriesPath).filePath(QStringLiteral("%1_%2").arg(slug).arg(suffix++));
     }
 
     QString err;
@@ -625,19 +672,14 @@ QVariantMap TemplateManager::saveProjectAsTemplate(const QString &projectRoot,
         return res;
     }
 
-    QString inferredFam, inferredMcu, inferredFw;
-    bool isCubeMx = false;
-    inferMetadataFromProject(targetDir, &inferredFam, &inferredMcu, &inferredFw, &isCubeMx);
-
-    const QString finalFamily = family.trimmed().isEmpty() ? inferredFam : family.trimmed();
+    const QString finalFamily = family.trimmed().isEmpty() ? familyDisplayFromSeries(seriesDir) : family.trimmed();
     const QString finalMcu = mcu.trimmed().isEmpty() ? inferredMcu : mcu.trimmed();
     const QString finalFramework = framework.trimmed().isEmpty() ? inferredFw : framework.trimmed();
     const QString finalDesc = description.trimmed().isEmpty()
-        ? QStringLiteral("由项目 %1 保存的自定义 STM32 工程模板。").arg(QFileInfo(srcRoot).fileName())
+        ? QStringLiteral("基于项目 %1 保存的 STM32 CMake 工程模板。").arg(QFileInfo(srcRoot).fileName())
         : description.trimmed();
 
     QJsonObject meta;
-    meta[QStringLiteral("id")] = QFileInfo(targetDir).fileName();
     meta[QStringLiteral("name")] = trimmedName;
     meta[QStringLiteral("family")] = finalFamily;
     meta[QStringLiteral("mcu")] = finalMcu;
@@ -649,7 +691,6 @@ QVariantMap TemplateManager::saveProjectAsTemplate(const QString &projectRoot,
     if (!finalFramework.isEmpty())
         tags.append(finalFramework);
     tags.append(isCubeMx ? QStringLiteral("CubeMX") : QStringLiteral("CMake"));
-    tags.append(QStringLiteral("我的模板"));
     meta[QStringLiteral("tags")] = tags;
 
     QFile mf(QDir(targetDir).filePath(QStringLiteral("template.json")));
@@ -664,7 +705,8 @@ QVariantMap TemplateManager::saveProjectAsTemplate(const QString &projectRoot,
 
     res[QStringLiteral("ok")] = true;
     res[QStringLiteral("templatePath")] = targetDir;
-    res[QStringLiteral("templateId")] = QStringLiteral("user:") + QFileInfo(targetDir).fileName();
+    res[QStringLiteral("seriesDir")] = seriesDir;
+    res[QStringLiteral("templateId")] = seriesDir + QLatin1Char('/') + QFileInfo(targetDir).fileName();
     return res;
 }
 
@@ -684,7 +726,6 @@ QVariantMap TemplateManager::importTemplateFolder(const QString &folderUrlOrPath
         return res;
     }
 
-    // Read existing template.json if present; otherwise infer from folder
     QString name = QFileInfo(srcRoot).fileName();
     QString family, mcu, framework, desc;
     bool isCubeMx = false;
@@ -708,17 +749,13 @@ QVariantMap TemplateManager::importTemplateFolder(const QString &folderUrlOrPath
     return saveProjectAsTemplate(srcRoot, name, family, mcu, framework, desc);
 }
 
-QVariantMap TemplateManager::deleteUserTemplate(const QString &templateId)
+QVariantMap TemplateManager::deleteTemplate(const QString &templateId)
 {
     QVariantMap res;
     res[QStringLiteral("ok")] = false;
 
     for (const TemplateEntry &e : m_entries) {
         if (e.id == templateId) {
-            if (e.isBuiltIn) {
-                res[QStringLiteral("error")] = QStringLiteral("内置官方模板不可删除。");
-                return res;
-            }
             QString trashPath;
             if (!QFile::moveToTrash(e.sourcePath, &trashPath)) {
                 if (!QDir(e.sourcePath).removeRecursively()) {
@@ -736,15 +773,14 @@ QVariantMap TemplateManager::deleteUserTemplate(const QString &templateId)
     return res;
 }
 
-void TemplateManager::openUserTemplatesDir() const
+void TemplateManager::openTemplatesDir() const
 {
-    const QString dirPath = userTemplatesDir();
-    QDir().mkpath(dirPath);
+    ensureDefaultSeriesDirs(m_templatesRootDir);
 #ifdef Q_OS_MACOS
-    QProcess::startDetached(QStringLiteral("/usr/bin/open"), {dirPath});
+    QProcess::startDetached(QStringLiteral("/usr/bin/open"), {m_templatesRootDir});
 #elif defined(Q_OS_WIN)
-    QProcess::startDetached(QStringLiteral("explorer.exe"), {QDir::toNativeSeparators(dirPath)});
+    QProcess::startDetached(QStringLiteral("explorer.exe"), {QDir::toNativeSeparators(m_templatesRootDir)});
 #else
-    QProcess::startDetached(QStringLiteral("xdg-open"), {dirPath});
+    QProcess::startDetached(QStringLiteral("xdg-open"), {m_templatesRootDir});
 #endif
 }

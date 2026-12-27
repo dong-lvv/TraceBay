@@ -10,7 +10,7 @@ Popup {
 
     signal projectCreated(string projectPath, string entryFilePath, string templateName)
 
-    property string activeFilter: "all" // "all" | "builtin" | "user" | "family:<FAM>"
+    property string activeFilter: "all" // "all" | "series:<dir>"
     property string selectedTemplateId: ""
     property string errorMessage: ""
     property string statusMessage: ""
@@ -44,14 +44,25 @@ Popup {
         let list = templateManager ? templateManager.templates : []
         if (filterKey === "all")
             return list.length
-        let n = 0
-        for (let i = 0; i < list.length; ++i) {
-            let t = list[i]
-            if (filterKey === "builtin" && t.isBuiltIn) n++
-            else if (filterKey === "user" && !t.isBuiltIn) n++
-            else if (filterKey.startsWith("family:") && t.family === filterKey.substring(7)) n++
+        if (filterKey.startsWith("series:")) {
+            let key = filterKey.substring(7)
+            let n = 0
+            for (let i = 0; i < list.length; ++i) {
+                if (list[i].seriesDir === key)
+                    n++
+            }
+            return n
         }
-        return n
+        return 0
+    }
+
+    function seriesDisplayName(seriesKey) {
+        if (!seriesKey)
+            return ""
+        let lower = seriesKey.toLowerCase()
+        if (/^[fghluw][0-9][a-z0-9]?$/.test(lower))
+            return "STM32 " + lower.toUpperCase()
+        return seriesKey.toUpperCase()
     }
 
     function rebuildFiltered() {
@@ -61,17 +72,13 @@ Popup {
             let t = list[i]
             if (activeFilter === "all") {
                 out.push(t)
-            } else if (activeFilter === "builtin") {
-                if (t.isBuiltIn) out.push(t)
-            } else if (activeFilter === "user") {
-                if (!t.isBuiltIn) out.push(t)
-            } else if (activeFilter.startsWith("family:")) {
-                if (t.family === activeFilter.substring(7)) out.push(t)
+            } else if (activeFilter.startsWith("series:")) {
+                if (t.seriesDir === activeFilter.substring(7))
+                    out.push(t)
             }
         }
         filteredTemplates = out
 
-        // Keep selection if still visible; otherwise select first
         let stillExists = false
         for (let j = 0; j < out.length; ++j) {
             if (out[j].id === selectedTemplateId) {
@@ -131,14 +138,26 @@ Popup {
             root.statusMessage = ""
             let res = root.templateManager.importTemplateFolder(selectedFolder.toString())
             if (res.ok) {
-                root.activeFilter = "user"
+                if (res.seriesDir)
+                    root.activeFilter = "series:" + res.seriesDir
                 root.rebuildFiltered()
                 if (res.templateId)
                     root.selectedTemplateId = res.templateId
-                root.statusMessage = qsTr("模板导入成功，已保存到“我的模板”。")
+                root.statusMessage = qsTr("模板导入成功，已保存到 ") + (res.templatePath ? res.templatePath : root.templateManager.templatesRootDir)
             } else {
                 root.errorMessage = res.error ? res.error : qsTr("导入模板失败。")
             }
+        }
+    }
+
+    FolderDialog {
+        id: changeTemplatesRootDialog
+        title: qsTr("选择模板保存目录")
+        onAccepted: {
+            AppSettings.templatesDir = selectedFolder.toString()
+            root.activeFilter = "all"
+            root.errorMessage = ""
+            root.statusMessage = qsTr("模板目录已切换为：") + AppSettings.templatesDir
         }
     }
 
@@ -283,10 +302,11 @@ Popup {
                     }
 
                     Text {
-                        text: qsTr("选择内置或自定义 CMake 模板创建项目；也可直接通过“打开项目”加载 STM32CubeMX 工程")
+                        text: qsTr("模板目录：") + (root.templateManager ? root.templateManager.templatesRootDir : "")
+                        font.family: Theme.monoFont
                         font.pixelSize: 11
                         color: Theme.textMuted
-                        elide: Text.ElideRight
+                        elide: Text.ElideMiddle
                         Layout.fillWidth: true
                     }
                 }
@@ -338,13 +358,13 @@ Popup {
             }
         }
 
-        // 中部主体：左侧分类筛选 + 右侧模板列表与创建表单
+        // 中部主体：左侧芯片系列筛选 + 右侧模板列表与创建表单
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 0
 
-            // 左侧导航栏
+            // 左侧导航栏（按模板目录下的芯片系列子目录分类）
             Rectangle {
                 Layout.preferredWidth: 184
                 Layout.fillHeight: true
@@ -355,31 +375,10 @@ Popup {
                     anchors.margins: 10
                     spacing: 4
 
-                    Text {
-                        Layout.leftMargin: 6
-                        Layout.bottomMargin: 2
-                        text: qsTr("模板来源")
-                        font.pixelSize: 11
-                        font.weight: Font.DemiBold
-                        color: Theme.textMuted
-                    }
-
                     FilterNavRow {
                         label: qsTr("全部模板")
                         filterKey: "all"
                         badgeCount: root.countForFilter("all")
-                    }
-
-                    FilterNavRow {
-                        label: qsTr("内置模板")
-                        filterKey: "builtin"
-                        badgeCount: root.countForFilter("builtin")
-                    }
-
-                    FilterNavRow {
-                        label: qsTr("我的模板")
-                        filterKey: "user"
-                        badgeCount: root.countForFilter("user")
                     }
 
                     Rectangle {
@@ -393,7 +392,7 @@ Popup {
                     Text {
                         Layout.leftMargin: 6
                         Layout.bottomMargin: 2
-                        text: qsTr("芯片系列")
+                        text: qsTr("芯片系列目录")
                         font.pixelSize: 11
                         font.weight: Font.DemiBold
                         color: Theme.textMuted
@@ -417,9 +416,9 @@ Popup {
                                 delegate: FilterNavRow {
                                     id: famRow
                                     required property string modelData
-                                    label: famRow.modelData
-                                    filterKey: "family:" + famRow.modelData
-                                    badgeCount: root.countForFilter("family:" + famRow.modelData)
+                                    label: root.seriesDisplayName(famRow.modelData) + " (" + famRow.modelData + ")"
+                                    filterKey: "series:" + famRow.modelData
+                                    badgeCount: root.countForFilter("series:" + famRow.modelData)
                                 }
                             }
                         }
@@ -437,7 +436,14 @@ Popup {
                         Layout.fillWidth: true
                         text: qsTr("打开模板目录")
                         subtle: true
-                        onClicked: root.templateManager.openUserTemplatesDir()
+                        onClicked: root.templateManager.openTemplatesDir()
+                    }
+
+                    WizardBtn {
+                        Layout.fillWidth: true
+                        text: qsTr("更改模板目录...")
+                        subtle: true
+                        onClicked: changeTemplatesRootDialog.open()
                     }
                 }
 
@@ -465,14 +471,14 @@ Popup {
                     Column {
                         visible: root.filteredTemplates.length === 0
                         anchors.centerIn: parent
-                        width: Math.min(parent.width - 48, 380)
+                        width: Math.min(parent.width - 48, 420)
                         spacing: 8
 
                         Text {
                             anchors.horizontalCenter: parent.horizontalCenter
-                            text: root.activeFilter === "user"
-                                  ? qsTr("还没有自定义模板")
-                                  : qsTr("当前分类下暂无模板")
+                            text: root.activeFilter.startsWith("series:")
+                                  ? (root.seriesDisplayName(root.activeFilter.substring(7)) + qsTr(" 目录下暂无模板"))
+                                  : qsTr("模板目录中暂无工程模板")
                             font.pixelSize: 14
                             font.weight: Font.DemiBold
                             color: Theme.textPrimary
@@ -482,7 +488,14 @@ Popup {
                             width: parent.width
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.WordWrap
-                            text: qsTr("你可以点击右上角“导入模板...”导入任意 STM32 CMake 工程，或在打开已有工程后通过“项目 → 将当前项目保存为模板...”一键保存复用。")
+                            text: {
+                                let base = root.templateManager ? root.templateManager.templatesRootDir : "~/TraceBay/templates"
+                                let sub = root.activeFilter.startsWith("series:")
+                                          ? ("/" + root.activeFilter.substring(7))
+                                          : "/f1"
+                                return qsTr("你可以直接把 STM32 CMake 工程放到 ") + base + sub
+                                       + qsTr(" 目录中并点击刷新，或点击右上角“导入模板...”，也可以在打开任意工程后通过“项目 → 将当前项目保存为模板...”一键保存。")
+                            }
                             font.pixelSize: 12
                             color: Theme.textMuted
                             lineHeight: 1.45
@@ -543,6 +556,24 @@ Popup {
                                     Layout.fillWidth: true
                                     spacing: 8
 
+                                    // 系列子目录徽章（如 F1 / F4 / F7）
+                                    Rectangle {
+                                        Layout.preferredWidth: seriesBadgeTxt.implicitWidth + 12
+                                        Layout.preferredHeight: 20
+                                        radius: 4
+                                        color: Theme.successSoft
+
+                                        Text {
+                                            id: seriesBadgeTxt
+                                            anchors.centerIn: parent
+                                            text: tplCard.modelData.seriesDir.toUpperCase()
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: 10
+                                            font.weight: Font.Bold
+                                            color: Theme.success
+                                        }
+                                    }
+
                                     Text {
                                         text: tplCard.modelData.name
                                         font.pixelSize: 13
@@ -570,26 +601,8 @@ Popup {
                                         }
                                     }
 
-                                    // 来源徽章
+                                    // 删除模板按钮
                                     Rectangle {
-                                        Layout.preferredWidth: srcBadgeTxt.implicitWidth + 12
-                                        Layout.preferredHeight: 20
-                                        radius: 4
-                                        color: tplCard.modelData.isBuiltIn ? Theme.successSoft : Theme.surfaceSubtle
-
-                                        Text {
-                                            id: srcBadgeTxt
-                                            anchors.centerIn: parent
-                                            text: tplCard.modelData.isBuiltIn ? qsTr("内置") : qsTr("自定义")
-                                            font.pixelSize: 10
-                                            font.weight: Font.Medium
-                                            color: tplCard.modelData.isBuiltIn ? Theme.success : Theme.textSecondary
-                                        }
-                                    }
-
-                                    // 删除用户自定义模板按钮
-                                    Rectangle {
-                                        visible: !tplCard.modelData.isBuiltIn
                                         Layout.preferredWidth: delTxt.implicitWidth + 12
                                         Layout.preferredHeight: 20
                                         radius: 4
@@ -610,11 +623,11 @@ Popup {
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: function(mouse) {
                                                 mouse.accepted = true
-                                                let res = root.templateManager.deleteUserTemplate(tplCard.modelData.id)
+                                                let res = root.templateManager.deleteTemplate(tplCard.modelData.id)
                                                 if (!res.ok && res.error)
                                                     root.errorMessage = res.error
                                                 else
-                                                    root.statusMessage = qsTr("已将自定义模板移至废纸篓。")
+                                                    root.statusMessage = qsTr("已将模板移至废纸篓。")
                                             }
                                         }
                                     }
@@ -634,7 +647,7 @@ Popup {
                                     spacing: 6
 
                                     Text {
-                                        text: qsTr("系列: ") + tplCard.modelData.family
+                                        text: qsTr("目录: ") + tplCard.modelData.seriesDir
                                               + "  ·  " + qsTr("框架: ") + tplCard.modelData.framework
                                         font.pixelSize: 11
                                         color: Theme.textMuted

@@ -9,7 +9,7 @@ DMG_ROOT="${DIST_DIR}/dmg_root"
 APP_NAME="TraceBay.app"
 APP_BUNDLE="${DMG_ROOT}/${APP_NAME}"
 ARCH="$(uname -m)"
-VERSION="1.1"
+VERSION="1.2"
 DMG_OUT="${DIST_DIR}/TraceBay-${VERSION}-macOS-${ARCH}.dmg"
 
 echo "==> [1/5] Configuring & building Release (${ARCH})..."
@@ -18,7 +18,7 @@ cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" \
     -DCMAKE_PREFIX_PATH="${QT_PREFIX}"
 cmake --build "${BUILD_DIR}" --target appTraceBay --parallel "$(sysctl -n hw.ncpu)"
 
-echo "==> [2/5] Staging ${APP_NAME} & bundling templates..."
+echo "==> [2/5] Staging ${APP_NAME}..."
 rm -rf "${DMG_ROOT}" "${DMG_OUT}"
 mkdir -p "${DMG_ROOT}"
 cp -R "${BUILD_DIR}/appTraceBay.app" "${APP_BUNDLE}"
@@ -30,13 +30,6 @@ cp -R "${BUILD_DIR}/appTraceBay.app" "${APP_BUNDLE}"
     || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string TraceBay" "${APP_BUNDLE}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :NSHighResolutionCapable true" "${APP_BUNDLE}/Contents/Info.plist" 2>/dev/null \
     || /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "${APP_BUNDLE}/Contents/Info.plist"
-
-# Bundle built-in STM32 project templates inside Contents/Resources/templates
-if [ -d "${ROOT_DIR}/templates" ]; then
-    mkdir -p "${APP_BUNDLE}/Contents/Resources/templates"
-    cp -R "${ROOT_DIR}/templates/"* "${APP_BUNDLE}/Contents/Resources/templates/"
-    find "${APP_BUNDLE}/Contents/Resources/templates" -name ".DS_Store" -delete
-fi
 
 echo "==> [3/5] Running macdeployqt..."
 QML_SCAN_DIR="${DIST_DIR}/qml_scan"
