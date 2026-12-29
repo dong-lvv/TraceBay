@@ -9,7 +9,7 @@ DMG_ROOT="${DIST_DIR}/dmg_root"
 APP_NAME="TraceBay.app"
 APP_BUNDLE="${DMG_ROOT}/${APP_NAME}"
 ARCH="$(uname -m)"
-VERSION="1.2"
+VERSION="1.3"
 DMG_OUT="${DIST_DIR}/TraceBay-${VERSION}-macOS-${ARCH}.dmg"
 
 echo "==> [1/5] Configuring & building Release (${ARCH})..."

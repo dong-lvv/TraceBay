@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(TraceBay VERSION 1.2 LANGUAGES CXX OBJCXX)
+project(TraceBay VERSION 1.3 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(QT_QML_GENERATE_QMLLS_INI ON)
@@ -17,6 +17,27 @@ endif()
 set(MACOS_APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/AppIcon.icns")
 set_source_files_properties(${MACOS_APP_ICON} PROPERTIES
     MACOSX_PACKAGE_LOCATION "Resources"
+)
+
+add_library(vterm_static STATIC
+    third_party/libvterm/src/encoding.c
+    third_party/libvterm/src/keyboard.c
+    third_party/libvterm/src/mouse.c
+    third_party/libvterm/src/parser.c
+    third_party/libvterm/src/pen.c
+    third_party/libvterm/src/screen.c
+    third_party/libvterm/src/state.c
+    third_party/libvterm/src/unicode.c
+    third_party/libvterm/src/vterm.c
+)
+target_include_directories(vterm_static
+    PUBLIC third_party/libvterm/include
+    PRIVATE third_party/libvterm/src
+)
+target_compile_options(vterm_static PRIVATE
+    -Wno-unused-parameter
+    -Wno-sign-compare
+    -Wno-missing-field-initializers
 )
 
 qt_add_executable(appTraceBay
@@ -54,6 +75,8 @@ qt_add_qml_module(appTraceBay
         DisassemblyManager.cpp
         SerialManager.h
         SerialManager.cpp
+        TerminalWidget.h
+        TerminalWidget.cpp
     QML_FILES
         Main.qml
         ToolchainDialog.qml
@@ -93,7 +116,7 @@ set_target_properties(appTraceBay PROPERTIES
 )
 
 target_link_libraries(appTraceBay
-    PRIVATE Qt6::Quick
+    PRIVATE Qt6::Quick vterm_static
 )
 
 if(APPLE)

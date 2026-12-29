@@ -190,7 +190,7 @@ ApplicationWindow {
     property bool bottomCollapsePreview: false
     property int activeActivityIndex: 0      // 0: 项目, 1: 全局搜索, 2: 调试
     property int activeTabIndex: -1
-    property int activeBottomTabIndex: 0     // 0: 构建输出, 1: OpenOCD, 2: 调试日志, 3: 问题
+    property int activeBottomTabIndex: 0     // 0: 构建输出, 1: OpenOCD, 2: 调试日志, 3: 问题, 4: 终端
     property string selectedTreePath: ""
     property bool syncingEditor: false
     property bool debugAfterBuild: false
@@ -223,6 +223,19 @@ ApplicationWindow {
             window.activeActivityIndex = 1
             window.setSidebarVisible(true)
             globalSearchSidebar.focusSearchInput()
+        }
+    }
+
+    Shortcut {
+        sequences: ["Meta+`"]
+        onActivated: {
+            if (!projectManager.hasProject)
+                return
+            if (window.isBottomShown && window.activeBottomTabIndex === 4 && terminalWidget.activeFocus) {
+                window.setBottomPanelVisible(false)
+            } else {
+                window.openIntegratedTerminal()
+            }
         }
     }
 
@@ -273,6 +286,30 @@ ApplicationWindow {
 
     onActiveTabIndexChanged: syncEditorFromActiveTab()
 
+    onActiveBottomTabIndexChanged: {
+        if (activeBottomTabIndex === 4 && projectManager.hasProject) {
+            if (!terminalWidget.running)
+                terminalWidget.startShell(projectManager.rootPath)
+            Qt.callLater(function() {
+                if (window.activeBottomTabIndex === 4 && window.isBottomShown)
+                    terminalWidget.forceActiveFocus()
+            })
+        }
+    }
+
+    function openIntegratedTerminal() {
+        if (!projectManager.hasProject)
+            return
+        ensureMainWindowVisible()
+        setBottomPanelVisible(true)
+        activeBottomTabIndex = 4
+        if (!terminalWidget.running)
+            terminalWidget.startShell(projectManager.rootPath)
+        Qt.callLater(function() {
+            terminalWidget.forceActiveFocus()
+        })
+    }
+
     function appendBuildLog(line) {
         buildManager.appendBuildLog(line)
     }
@@ -282,6 +319,7 @@ ApplicationWindow {
             debugManager.stopDebug()
         openTabsModel.clear()
         codeEditor.clearOpenBuffers()
+        terminalWidget.stopShell()
         activeTabIndex = -1
         selectedTreePath = ""
         projectManager.openProject(folderUrl)
@@ -289,6 +327,9 @@ ApplicationWindow {
             buildManager.updateProject(projectManager.rootPath)
             setSidebarVisible(true)
             activeActivityIndex = 0
+            if (activeBottomTabIndex === 4) {
+                terminalWidget.restartShell(projectManager.rootPath)
+            }
             appendBuildLog("[Workspace] 已打开项目目录: " + projectManager.rootPath)
         }
     }
@@ -321,6 +362,7 @@ ApplicationWindow {
             debugManager.stopDebug()
         openTabsModel.clear()
         codeEditor.clearOpenBuffers()
+        terminalWidget.stopShell()
         activeTabIndex = -1
         selectedTreePath = ""
         projectManager.closeProject()
@@ -836,6 +878,13 @@ ApplicationWindow {
         return Theme.textSecondary
     }
 
+    function ensureMainWindowVisible() {
+        if (!window.visible)
+            window.show()
+        window.raise()
+        window.requestActivate()
+    }
+
     // =========================================================================
     // macOS 原生系统菜单栏（顶部屏幕菜单栏同样可用）
     // =========================================================================
@@ -846,13 +895,19 @@ ApplicationWindow {
             Platform.MenuItem {
                 text: qsTr("新建项目...")
                 shortcut: StandardKey.New
-                onTriggered: newProjectDialog.openWizard()
+                onTriggered: {
+                    window.ensureMainWindowVisible()
+                    newProjectDialog.openWizard()
+                }
             }
 
             Platform.MenuItem {
                 text: qsTr("打开项目...")
                 shortcut: StandardKey.Open
-                onTriggered: folderDialog.open()
+                onTriggered: {
+                    window.ensureMainWindowVisible()
+                    folderDialog.open()
+                }
             }
 
             Platform.MenuItem {
@@ -983,6 +1038,13 @@ ApplicationWindow {
                 onTriggered: window.openDisassemblyForProject("")
             }
 
+            Platform.MenuItem {
+                text: qsTr("集成终端")
+                shortcut: "Meta+`"
+                enabled: projectManager.hasProject
+                onTriggered: window.openIntegratedTerminal()
+            }
+
             Platform.MenuSeparator {}
 
             Platform.MenuItem {
@@ -994,7 +1056,10 @@ ApplicationWindow {
             Platform.MenuItem {
                 text: qsTr("设置...")
                 shortcut: StandardKey.Preferences
-                onTriggered: settingsDialog.openAtCategory(0)
+                onTriggered: {
+                    window.ensureMainWindowVisible()
+                    settingsDialog.openAtCategory(0)
+                }
             }
         }
     }
@@ -3070,7 +3135,8 @@ ApplicationWindow {
                                             qsTr("构建输出"),
                                             qsTr("OpenOCD 日志"),
                                             qsTr("调试控制台"),
-                                            qsTr("问题 (") + (diagnosticsManager.diagnostics.length > 0 ? diagnosticsManager.diagnostics.length : buildManager.problemCount) + ")"
+                                            qsTr("问题 (") + (diagnosticsManager.diagnostics.length > 0 ? diagnosticsManager.diagnostics.length : buildManager.problemCount) + ")",
+                                            qsTr("终端")
                                         ]
 
                                         delegate: Item {
@@ -3109,6 +3175,47 @@ ApplicationWindow {
                                     }
 
                                     Item { Layout.fillWidth: true }
+
+                                    Text {
+                                        visible: window.activeBottomTabIndex === 4 && terminalWidget.running
+                                        text: (terminalWidget.terminalTitle.length > 0 ? terminalWidget.terminalTitle : "zsh")
+                                              + "  ·  " + terminalWidget.cols + "×" + terminalWidget.rows
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: 11
+                                        color: Theme.textMuted
+                                        elide: Text.ElideMiddle
+                                        Layout.maximumWidth: 260
+                                    }
+
+                                    ToolbarButton {
+                                        visible: window.activeBottomTabIndex === 4
+                                        text: qsTr("定位项目")
+                                        tip: qsTr("在终端中切换到当前项目根目录")
+                                        onClicked: {
+                                            terminalWidget.changeDirectory(projectManager.rootPath)
+                                            terminalWidget.forceActiveFocus()
+                                        }
+                                    }
+
+                                    ToolbarButton {
+                                        visible: window.activeBottomTabIndex === 4
+                                        text: qsTr("清屏")
+                                        tip: qsTr("清空终端内容 (⌘K)")
+                                        onClicked: {
+                                            terminalWidget.clearTerminal()
+                                            terminalWidget.forceActiveFocus()
+                                        }
+                                    }
+
+                                    ToolbarButton {
+                                        visible: window.activeBottomTabIndex === 4
+                                        text: qsTr("重启")
+                                        tip: qsTr("重新启动终端会话")
+                                        onClicked: {
+                                            terminalWidget.restartShell(projectManager.rootPath)
+                                            terminalWidget.forceActiveFocus()
+                                        }
+                                    }
 
                                     ToolbarButton {
                                         visible: window.activeBottomTabIndex <= 2
@@ -3282,6 +3389,221 @@ ApplicationWindow {
                                         font.pixelSize: 11
                                         color: Theme.textSecondary
                                         text: (diagnosticsManager.diagnostics.length > 0 ? qsTr("── 最近构建诊断 ──\n") : "") + buildManager.problemsLog
+                                    }
+                                }
+                            }
+
+                            // 系统集成终端视图（PTY + libvterm 完整 VT100/xterm 仿真）
+                            Item {
+                                id: terminalPane
+                                visible: window.activeBottomTabIndex === 4
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                clip: true
+
+                                TerminalWidget {
+                                    id: terminalWidget
+                                    anchors.fill: parent
+                                    darkMode: Theme.isDark
+                                    fontFamily: AppSettings.editorFontFamily
+                                    fontSize: Math.max(11, AppSettings.editorFontSize - 1)
+                                    toolchainManager: toolchainManager
+                                    onContextMenuRequested: function(mx, my) {
+                                        terminalContextMenu.popup(mx, my)
+                                    }
+                                }
+
+                                // 轻量历史回看滚动条指示器
+                                Rectangle {
+                                    visible: terminalWidget.scrollbackCount > 0
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 3
+                                    width: 6
+                                    radius: 3
+                                    color: Theme.isDark ? "#5A5A5A" : "#B8BFC7"
+                                    opacity: terminalWidget.scrollOffset > 0 ? 0.85 : 0.45
+                                    readonly property int totalLines: terminalWidget.scrollbackCount + terminalWidget.rows
+                                    readonly property real trackH: Math.max(20, parent.height - 8)
+                                    height: Math.max(24, trackH * (terminalWidget.rows / Math.max(1, totalLines)))
+                                    y: 4 + (trackH - height) * (1.0 - terminalWidget.scrollOffset / Math.max(1, terminalWidget.scrollbackCount))
+                                }
+
+                                // 向上翻看历史时显示“回到底部”快捷胶囊
+                                Rectangle {
+                                    visible: terminalWidget.scrollOffset > 0
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 16
+                                    anchors.bottom: parent.bottom
+                                    anchors.bottomMargin: 10
+                                    width: scrollBottomTxt.implicitWidth + 16
+                                    height: 24
+                                    radius: 12
+                                    color: scrollBottomMouse.containsMouse ? Theme.accentHover : Theme.accent
+
+                                    Text {
+                                        id: scrollBottomTxt
+                                        anchors.centerIn: parent
+                                        text: qsTr("回到底部 ↓")
+                                        font.pixelSize: 11
+                                        font.weight: Font.Medium
+                                        color: "#FFFFFF"
+                                    }
+
+                                    MouseArea {
+                                        id: scrollBottomMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            terminalWidget.scrollToBottom()
+                                            terminalWidget.forceActiveFocus()
+                                        }
+                                    }
+                                }
+
+                                // 终端右键菜单
+                                Menu {
+                                    id: terminalContextMenu
+                                    width: 196
+                                    padding: 4
+
+                                    background: Rectangle {
+                                        color: Theme.popupBg
+                                        radius: 8
+                                        border.width: 1
+                                        border.color: Theme.borderStrong
+                                    }
+
+                                    MenuItem {
+                                        id: termCopyItem
+                                        text: qsTr("复制                   ⌘C")
+                                        enabled: terminalWidget.hasSelection
+                                        implicitHeight: 28
+                                        onTriggered: {
+                                            terminalWidget.copySelection()
+                                            terminalWidget.forceActiveFocus()
+                                        }
+                                        contentItem: Text {
+                                            leftPadding: 10; rightPadding: 10
+                                            verticalAlignment: Text.AlignVCenter
+                                            text: termCopyItem.text
+                                            font.pixelSize: 12
+                                            color: !termCopyItem.enabled ? Theme.textMuted : Theme.textPrimary
+                                        }
+                                        background: Rectangle {
+                                            radius: 5
+                                            color: termCopyItem.highlighted && termCopyItem.enabled ? Theme.activeItemBg : "transparent"
+                                        }
+                                    }
+
+                                    MenuItem {
+                                        id: termPasteItem
+                                        text: qsTr("粘贴                   ⌘V")
+                                        implicitHeight: 28
+                                        onTriggered: {
+                                            terminalWidget.pasteClipboard()
+                                            terminalWidget.forceActiveFocus()
+                                        }
+                                        contentItem: Text {
+                                            leftPadding: 10; rightPadding: 10
+                                            verticalAlignment: Text.AlignVCenter
+                                            text: termPasteItem.text
+                                            font.pixelSize: 12
+                                            color: Theme.textPrimary
+                                        }
+                                        background: Rectangle {
+                                            radius: 5
+                                            color: termPasteItem.highlighted ? Theme.activeItemBg : "transparent"
+                                        }
+                                    }
+
+                                    MenuItem {
+                                        id: termSelectAllItem
+                                        text: qsTr("全选                   ⌘A")
+                                        implicitHeight: 28
+                                        onTriggered: {
+                                            terminalWidget.selectAll()
+                                            terminalWidget.forceActiveFocus()
+                                        }
+                                        contentItem: Text {
+                                            leftPadding: 10; rightPadding: 10
+                                            verticalAlignment: Text.AlignVCenter
+                                            text: termSelectAllItem.text
+                                            font.pixelSize: 12
+                                            color: Theme.textPrimary
+                                        }
+                                        background: Rectangle {
+                                            radius: 5
+                                            color: termSelectAllItem.highlighted ? Theme.activeItemBg : "transparent"
+                                        }
+                                    }
+
+                                    MenuSeparator {
+                                        padding: 4
+                                        contentItem: Rectangle { implicitHeight: 1; color: Theme.borderSubtle }
+                                    }
+
+                                    MenuItem {
+                                        id: termClearItem
+                                        text: qsTr("清屏                   ⌘K")
+                                        implicitHeight: 28
+                                        onTriggered: {
+                                            terminalWidget.clearTerminal()
+                                            terminalWidget.forceActiveFocus()
+                                        }
+                                        contentItem: Text {
+                                            leftPadding: 10; rightPadding: 10
+                                            verticalAlignment: Text.AlignVCenter
+                                            text: termClearItem.text
+                                            font.pixelSize: 12
+                                            color: Theme.textPrimary
+                                        }
+                                        background: Rectangle {
+                                            radius: 5
+                                            color: termClearItem.highlighted ? Theme.activeItemBg : "transparent"
+                                        }
+                                    }
+
+                                    MenuItem {
+                                        id: termCdItem
+                                        text: qsTr("定位到项目目录")
+                                        implicitHeight: 28
+                                        onTriggered: {
+                                            terminalWidget.changeDirectory(projectManager.rootPath)
+                                            terminalWidget.forceActiveFocus()
+                                        }
+                                        contentItem: Text {
+                                            leftPadding: 10; rightPadding: 10
+                                            verticalAlignment: Text.AlignVCenter
+                                            text: termCdItem.text
+                                            font.pixelSize: 12
+                                            color: Theme.textPrimary
+                                        }
+                                        background: Rectangle {
+                                            radius: 5
+                                            color: termCdItem.highlighted ? Theme.activeItemBg : "transparent"
+                                        }
+                                    }
+
+                                    MenuItem {
+                                        id: termRestartItem
+                                        text: qsTr("重启终端")
+                                        implicitHeight: 28
+                                        onTriggered: {
+                                            terminalWidget.restartShell(projectManager.rootPath)
+                                            terminalWidget.forceActiveFocus()
+                                        }
+                                        contentItem: Text {
+                                            leftPadding: 10; rightPadding: 10
+                                            verticalAlignment: Text.AlignVCenter
+                                            text: termRestartItem.text
+                                            font.pixelSize: 12
+                                            color: Theme.textPrimary
+                                        }
+                                        background: Rectangle {
+                                            radius: 5
+                                            color: termRestartItem.highlighted ? Theme.activeItemBg : "transparent"
+                                        }
                                     }
                                 }
                             }

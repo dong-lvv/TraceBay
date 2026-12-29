@@ -32,6 +32,7 @@
   - 内置 **OpenOCD + `arm-none-eabi-gdb` (GDB/MI)** 调试器：编辑器行号槽点击设置断点，支持继续、暂停、单步跳过/进入/跳出、复位、实时 CPU 寄存器视图（HEX/DEC 切换与变更高亮）、监视表达式、局部变量、调用栈与 GDB 控制台。
 
 - **实用嵌入式分析工具**
+  - **内置完整系统终端（`⌃\``）**：基于 macOS PTY 与内嵌 `libvterm` 引擎，底部面板原生集成真实 `zsh` 终端，支持 256/TrueColor 彩色、中文宽字符与输入法、`vim`/`htop`/`less`/`gdb` 交互界面、3000 行历史回看、鼠标选区与右键菜单，自动继承工具链 `PATH` 并定位到当前项目根目录。
   - **反汇编与符号分析器（`⇧⌘D`）**：基于 `arm-none-eabi-objdump` / `arm-none-eabi-nm`，支持符号体积排行、Flash/RAM 内存段分布、C 源码混排反汇编、分支函数追踪与源码行一键跳转、导出 `.lst`，并可在编辑器中右键任意函数直接查看反汇编。
   - **内置串口调试助手（`⇧⌘M`）**：独立窗口，原生 macOS 串口通信，支持自定义波特率、数据位/校验位/停止位/流控、文本与 HEX 收发、时间戳、定时发送、快捷指令与日志导出。
   - **Homebrew 工具链管理与 ST-Link Target 检测**：底部状态栏实时状态灯检测 `brew`、`cmake`、`ninja`、`gcc`、`openocd`、`stlink`，支持版本查看、自定义路径、一键 Homebrew 安装与 `st-info --probe` 芯片识别。
@@ -40,7 +41,7 @@
 
 ## 快速安装（macOS Apple Silicon）
 
-1. 前往本仓库 [Releases v1.2](https://github.com/dong-lvv/TraceBay/releases/tag/v1.2) 下载 **`TraceBay-1.2-macOS-arm64.dmg`**。
+1. 前往本仓库 [Releases v1.3](https://github.com/dong-lvv/TraceBay/releases/tag/v1.3) 下载 **`TraceBay-1.3-macOS-arm64.dmg`**。
 2. 双击打开 `.dmg`，将 **`TraceBay.app`** 拖入 **`Applications`** 文件夹即可。
 3. 首次打开若 macOS 提示“无法验证开发者”，请在访达中右键点击 `TraceBay.app` → **打开**，或在终端执行：
    ```bash

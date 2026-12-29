@@ -188,24 +188,35 @@ Window {
 
     component LightCombo: ComboBox {
         id: lCombo
-        implicitHeight: 28
+        implicitHeight: 32
         font.pixelSize: 12
+        hoverEnabled: true
+
+        HoverHandler {
+            enabled: lCombo.enabled && !lCombo.editable
+            cursorShape: Qt.PointingHandCursor
+        }
 
         background: Rectangle {
             radius: 6
-            color: lCombo.enabled ? Theme.inputBg : Theme.buttonBg
+            color: !lCombo.enabled
+                   ? Theme.buttonBg
+                   : (lCombo.hovered && !lCombo.editable ? Theme.hoverBg : Theme.inputBg)
             border.width: 1
-            border.color: lCombo.activeFocus ? Theme.accent : Theme.borderStrong
+            border.color: (lCombo.activeFocus || lCombo.popup.visible)
+                          ? Theme.accent
+                          : (lCombo.hovered && lCombo.enabled ? Theme.accentBorder : Theme.borderStrong)
         }
 
         contentItem: TextInput {
-            leftPadding: 9
-            rightPadding: 22
+            leftPadding: 10
+            rightPadding: 32
             text: lCombo.editable ? lCombo.editText : lCombo.displayText
             font: lCombo.font
             color: lCombo.enabled ? Theme.textPrimary : Theme.textMuted
             verticalAlignment: Text.AlignVCenter
             readOnly: !lCombo.editable
+            enabled: lCombo.editable
             selectByMouse: lCombo.editable
             clip: true
             onTextEdited: {
@@ -214,26 +225,44 @@ Window {
             }
         }
 
-        indicator: Text {
+        indicator: Rectangle {
             anchors.right: parent.right
-            anchors.rightMargin: 8
-            anchors.verticalCenter: parent.verticalCenter
-            text: "▾"
-            font.pixelSize: 11
-            color: Theme.textSecondary
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.margins: 1
+            width: 30
+            radius: 5
+            color: lCombo.enabled && (lCombo.hovered || lCombo.popup.visible) ? Theme.hoverBg : "transparent"
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.topMargin: 5
+                anchors.bottomMargin: 5
+                width: 1
+                color: Theme.borderSubtle
+            }
+
+            Text {
+                anchors.centerIn: parent
+                text: "▾"
+                font.pixelSize: 14
+                color: lCombo.enabled ? Theme.textSecondary : Theme.textMuted
+            }
         }
 
         delegate: ItemDelegate {
             id: comboDel
             required property var modelData
             required property int index
-            width: lCombo.width
-            height: 28
+            width: lCombo.popup.availableWidth
+            height: 30
             highlighted: lCombo.highlightedIndex === index
 
             contentItem: Text {
-                leftPadding: 8
-                rightPadding: 8
+                leftPadding: 10
+                rightPadding: 10
                 text: lCombo.textRole ? (comboDel.modelData[lCombo.textRole] !== undefined ? comboDel.modelData[lCombo.textRole] : "") : comboDel.modelData
                 font.pixelSize: 12
                 color: comboDel.highlighted ? (Theme.isDark ? "#FFFFFF" : Theme.accent) : Theme.textPrimary
@@ -242,14 +271,15 @@ Window {
             }
 
             background: Rectangle {
-                color: comboDel.highlighted ? Theme.activeItemBg : Theme.popupBg
+                radius: 4
+                color: comboDel.highlighted ? Theme.activeItemBg : "transparent"
             }
         }
 
         popup: Popup {
             y: lCombo.height + 2
-            width: lCombo.width
-            implicitHeight: Math.min(240, contentItem.implicitHeight + 8)
+            width: Math.max(lCombo.width, 160)
+            implicitHeight: Math.min(260, contentItem.implicitHeight + 8)
             padding: 4
 
             background: Rectangle {
@@ -431,6 +461,7 @@ Window {
                             LightCombo {
                                 id: portCombo
                                 Layout.fillWidth: true
+                                Layout.preferredHeight: 36
                                 enabled: !serial.connected
                                 model: serial.availablePorts
                                 textRole: "display"
@@ -732,16 +763,6 @@ Window {
                                 cursorPosition = length
                         }
                     }
-                }
-
-                Text {
-                    visible: serial.receiveText.length === 0
-                    anchors.centerIn: parent
-                    text: serial.connected
-                          ? qsTr("串口已打开，等待接收 STM32 数据...")
-                          : qsTr("在左侧选择串口并点击“打开串口”开始通信")
-                    font.pixelSize: 13
-                    color: Theme.textMuted
                 }
             }
 
